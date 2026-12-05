@@ -6,10 +6,11 @@ from vivado_mcp import server
 
 
 def test_every_guide_is_readable_and_registered():
+    uris = {str(r.uri) for r in asyncio.run(server.mcp.list_resources())}
     for topic in server._GUIDES:
         text = server._read_guide(topic)
         assert len(text) > 300 and text.lstrip().startswith("#")
-        assert f"vivado://guide/{topic}" in server.mcp.resources
+        assert f"vivado://guide/{topic}" in uris
 
 
 def test_vivado_guide_tool():

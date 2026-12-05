@@ -31,8 +31,13 @@ Session lifecycle
 
 Window visibility
 -----------------
-Headless by default (``CREATE_NO_WINDOW``). ``show_window=True`` opens a visible
-console; the console log is written either way.
+Vivado never gets a console of its own (``CREATE_NO_WINDOW``); everything it prints goes to
+the ``-log`` console log. ``show_window=True`` opens a PowerShell window that follows that log
+live (``winproc.open_log_window``). A real Vivado console was tried first and failed: the
+synthesis/implementation processes started by ``launch_runs`` share it and switch it to raw
+output mode (CR/LF shown as glyphs, no scrolling: the window looks frozen), and a click in it
+(console "Select" mode) blocks every write, i.e. stalls Vivado itself. A log viewer can do
+neither, and closing it does not stop Vivado.
 """
 
 from __future__ import annotations
@@ -55,6 +60,7 @@ from vivado_mcp.console_log import ConsoleLog
 from vivado_mcp.session_logger import SessionLogger, get_default_log_dir
 
 CREATE_NO_WINDOW = 0x08000000  # Windows: suppress console popup
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000  # Windows: leave the MCP client's job (survive restarts)
 
 # Path to the bundled TCL server startup script.
 _TCL_SCRIPT = Path(__file__).with_name("vivado_socket_server.tcl")
@@ -139,6 +145,7 @@ class VivadoNativeTCPSession:
         self.command_timeout = command_timeout
         self.tcl_script = Path(tcl_script) if tcl_script else _TCL_SCRIPT
         self.show_window = show_window
+        self.window_state: str | None = None  # opened | already_open | unsupported | failed
         self.project = project
         self.console_settle = console_settle
         self._log_dir = log_dir
@@ -208,19 +215,6 @@ class VivadoNativeTCPSession:
             "-nojournal",
             "-log", str(self._console_path),
         ]
-        if self.show_window and os.name == "nt" and self.vivado_path.lower().endswith(
-            (".bat", ".cmd")
-        ):
-            command = subprocess.list2cmdline(vivado_args)
-            # Explicitly target the console device. The MCP server normally has
-            # stdio handles owned by its host app, and inheriting those handles
-            # makes Vivado output invisible even with CREATE_NEW_CONSOLE.
-            return [
-                os.environ.get("COMSPEC", "cmd.exe"),
-                "/d",
-                "/c",
-                f"call {command} >CON 2>&1",
-            ]
         return vivado_args
 
     # ------------------------------------------------------------------ #
@@ -380,6 +374,7 @@ class VivadoNativeTCPSession:
             self._console = ConsoleLog(log_path)
             self._console.skip_to_end()
         self._init_logger(self._vivado_pid)
+        self._open_window()
         return True
 
     def start(self) -> None:
@@ -408,25 +403,21 @@ class VivadoNativeTCPSession:
         self._console_path = self._new_console_path()
         self._console = ConsoleLog(self._console_path)
 
-        creationflags = 0
-        if os.name == "nt":
-            creationflags = (
-                subprocess.CREATE_NEW_CONSOLE if self.show_window else CREATE_NO_WINDOW
-            )
+        creationflags = CREATE_NO_WINDOW if os.name == "nt" else 0
 
         env = os.environ.copy()
         env[_HOST_ENV] = self.host
         env[_PORT_ENV] = str(self.port)
         env[_TOKEN_ENV] = self._token
 
-        # With a visible window all three std handles must be None so Windows
-        # attaches the new console's screen buffer directly to Vivado.
-        stdin = None if self.show_window else subprocess.DEVNULL
-        stdout = None if self.show_window else subprocess.PIPE
-        stderr = None if self.show_window else subprocess.STDOUT
+        # Visible mode: output to NUL (the -log file has all of it, the viewer window shows
+        # that file), so nothing can block Vivado's writes, even after this process exits.
+        stdin = subprocess.DEVNULL
+        stdout = subprocess.DEVNULL if self.show_window else subprocess.PIPE
+        stderr = subprocess.DEVNULL if self.show_window else subprocess.STDOUT
 
-        try:
-            self._proc = subprocess.Popen(
+        def popen(flags: int) -> subprocess.Popen:
+            return subprocess.Popen(
                 self._launch_command(),
                 cwd=os.path.dirname(self.vivado_path),
                 stdin=stdin,
@@ -434,11 +425,24 @@ class VivadoNativeTCPSession:
                 stderr=stderr,
                 encoding="utf-8" if not self.show_window else None,
                 errors="replace" if not self.show_window else None,
-                close_fds=self.show_window,
-                creationflags=creationflags,
+                close_fds=True,
+                creationflags=flags,
                 env=env,
                 start_new_session=(os.name != "nt"),
             )
+
+        try:
+            try:
+                # MCP clients run the server in a Job Object that is killed when the client
+                # restarts the server (e.g. after a request timeout). Breaking away keeps
+                # Vivado alive so the next server re-attaches instead of losing the design.
+                self._proc = popen(
+                    creationflags | CREATE_BREAKAWAY_FROM_JOB if os.name == "nt" else 0
+                )
+            except OSError:
+                if os.name != "nt":
+                    raise
+                self._proc = popen(creationflags)  # the job forbids breakaway
         except OSError as exc:
             self._reset_runtime()
             raise VivadoNativeTCPError(f"Failed to launch Vivado: {exc}") from exc
@@ -460,6 +464,21 @@ class VivadoNativeTCPSession:
             self._vivado_pid = info.get("pid")
         self._init_logger(self._proc.pid)
         self._write_state()
+        self._open_window()
+
+    def _open_window(self) -> None:
+        """show_window: a window that follows the console log live (one per log file)."""
+        if not self.show_window or self._console is None:
+            return
+        from vivado_mcp.winproc import open_log_window  # noqa: PLC0415
+
+        self.window_state = open_log_window(
+            self._console.path,
+            f"Vivado {self.port} (live console log) - closing this window does not stop Vivado",
+            "Vivado console output, live (read-only). Vivado keeps running if you close this"
+            " window; start_session(show_window=true) opens it again.",
+            tail=200,
+        )
 
     def _kill_tree(self) -> None:
         """
@@ -858,6 +877,7 @@ class VivadoNativeTCPSession:
             "uptime_seconds": round(uptime, 1),
             "commands_run": self._commands_run,
             "show_window": self.show_window,
+            "window": self.window_state,
             "project": self._logger.project if self._logger else self.project,
             "console_log": str(self._console.path) if self._console else None,
         }

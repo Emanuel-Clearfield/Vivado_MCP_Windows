@@ -8,7 +8,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-from vivado_mcp import hardware, rag_docs
+from vivado_mcp import hardware, rag_docs, soc, soc_tools
 from vivado_mcp.project_artifacts import (
     list_artifacts,
     parse_simulation_result,
@@ -97,7 +97,9 @@ async def start_session(
 
     Vivado hosts its own Tcl socket server, so the session survives MCP restarts:
     calling this again re-attaches instead of launching a second Vivado.
-    show_window=true opens a visible Vivado console. Cold start takes ~30 s.
+    show_window=true opens a window that shows Vivado's console output live (a read-only
+    view of the console log; closing it does not stop Vivado, calling this again reopens
+    it). Cold start takes ~30 s.
     """
     try:
         session = get_session(
@@ -108,6 +110,7 @@ async def start_session(
             project=project,
         )
         if session.is_alive():
+            await asyncio.to_thread(session._open_window)  # reopen a closed viewer window
             return {"status": "already_running", **session.status()}
         await asyncio.to_thread(session.start)
         info = session.status()
@@ -148,7 +151,7 @@ async def run_tcl_command(command: str, wait: float = 60.0) -> dict[str, object]
     """
     if not command or not command.strip():
         return _err("", "Missing required argument: 'command'.")
-    wait = max(0.0, float(wait))
+    wait = soc_tools.clamp_wait(wait)
     try:
         session = get_session()
         await asyncio.to_thread(_ensure_started, session)
@@ -175,7 +178,11 @@ async def _submit_and_wait(command: str, wait: float) -> dict[str, object]:
         out["status"] = "busy"
         out["job_id"] = session.running_job()
         return out
-    return await asyncio.to_thread(session.wait_job, job_id, max(0.0, float(wait)))
+    return await asyncio.to_thread(session.wait_job, job_id, soc_tools.clamp_wait(wait))
+
+
+# Zynq SoC / ARM tools (block design, custom AXI IP, Vitis, XSDB, UART): see soc_tools.py.
+soc_tools.register(mcp, _submit_and_wait, get_session)
 
 
 def _hardware_result(job: dict[str, object], parse) -> dict[str, object]:
@@ -250,18 +257,24 @@ async def program_device(
 
 @mcp.tool()
 async def job_status(job_id: str = "", wait: float = 0.0) -> dict[str, object]:
-    """Get the outcome of a background Tcl job started by run_tcl_command.
+    """Get the outcome of a background job: a Vivado Tcl job (run_tcl_command and the design
+    tools) or an ARM job (Vitis platform/app/build, run_on_arm, arm_memory, arm_state).
 
-    `job_id` defaults to the most recent job. With `wait` > 0 this blocks up to
-    that many seconds for the job to finish. Returns the same fields as
-    run_tcl_command: status "running" (with elapsed_s and the console so far)
-    until it finishes, then ok / error with the complete result and console.
-    The last 10 jobs are remembered.
+    `job_id` defaults to the most recent Vivado job. With `wait` > 0 this blocks up to
+    that many seconds (max 240) for the job to finish. Returns status "running" (with
+    elapsed_s and the output so far) until it finishes, then the tool's full result.
+    The last 10 Vivado jobs and 20 ARM jobs are remembered.
     """
+    arm = await asyncio.to_thread(soc_tools.arm_job_status, job_id, wait)
+    if arm is not None:
+        return arm
     if _session is None:
         return {"status": "error", "error": "No session has been started."}
     try:
-        return await asyncio.to_thread(_session.wait_job, job_id or None, max(0.0, float(wait)))
+        job = await asyncio.to_thread(_session.wait_job, job_id or None, soc_tools.clamp_wait(wait))
+        if str(job.get("command", "")).startswith(soc.PRELUDE_MARK):
+            return soc_tools.soc_result(job)  # a design tool's job: same compact result
+        return job
     except VivadoNativeTCPError as exc:
         return {"status": "error", "error": str(exc)}
 
@@ -473,6 +486,7 @@ _GUIDES = {
     "workflow": "Project -> simulate -> synthesis -> implementation -> bitstream -> program, with Tcl.",
     "tcl-cheatsheet": "Common Vivado/Tcl commands, properties, help, messages.",
     "troubleshooting": "Symptoms (running, busy, vague errors, crashes) and what to do.",
+    "zynq-soc": "ARM + FPGA (ZedBoard): block design, custom AXI IP, Vitis app, run, UART. No Tcl.",
 }
 
 
@@ -506,11 +520,17 @@ def guide_troubleshooting() -> str:
     return _read_guide("troubleshooting")
 
 
+@mcp.resource("vivado://guide/zynq-soc", mime_type="text/markdown")
+def guide_zynq_soc() -> str:
+    """ARM + FPGA flow on Zynq boards with the SoC tools (project to UART output)."""
+    return _read_guide("zynq-soc")
+
+
 @mcp.tool()
 async def vivado_guide(topic: str = "") -> dict[str, object]:
     """Read a usage guide (same text as the vivado://guide/<topic> resources).
 
-    Topics: overview, workflow, tcl-cheatsheet, troubleshooting. Call with no topic
+    Topics: overview, workflow, tcl-cheatsheet, troubleshooting, zynq-soc. Call with no topic
     to list them. Use this when your client does not expose MCP resources.
     """
     if not topic:

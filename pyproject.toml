@@ -38,6 +38,10 @@ rag = [
     "pyyaml>=6.0",
     "pymupdf>=1.24.0",
 ]
+# ARM/Zynq flow: UART console of the board (uart_monitor, run_on_arm uart_port).
+arm = [
+    "pyserial>=3.5",
+]
 dev = [
     "ruff>=0.6.0",
     "pytest>=8.0.0",

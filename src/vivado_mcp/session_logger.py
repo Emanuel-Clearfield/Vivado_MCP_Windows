@@ -45,11 +45,14 @@ _LOG_DIR_ENV = "VIVADO_MCP_LOG_DIR"
 
 # Regexes to detect project from TCL commands
 _OPEN_PROJECT_RE = re.compile(
-    r"open_project\s+[{\"']?([^}\"'\s]+\.xpr)[}\"']?",
+    r"open_project[ \t]+[{\"']?([^}\"'\s]+\.xpr)[}\"']?",
     re.IGNORECASE,
 )
+_BOOL_FLAGS = {"-force", "-in_memory", "-ip", "-rtl_kernel", "-quiet", "-verbose"}
 _CREATE_PROJECT_RE = re.compile(
-    r"create_project\s+(?:-[a-zA-Z0-9_]+\s+[^\s]+\s+)*[{\"']?([a-zA-Z0-9_-]+)[}\"']?",
+    # [ \t] not \s: in a multi-line script "\s+" crossed into the next line and logged
+    # projects named "puts" or "set_property".
+    r"create_project[ \t]+(?:-[a-zA-Z0-9_]+[ \t]+[^\s]+[ \t]+)*[{\"']?([a-zA-Z0-9_-]+)[}\"']?",
     re.IGNORECASE,
 )
 
@@ -242,13 +245,23 @@ class SessionLogger:
     def _detect_project_from_cmd(command: str) -> str | None:
         m = _OPEN_PROJECT_RE.search(command)
         if m:
-            return Path(m.group(1)).stem
+            stem = Path(m.group(1)).stem
+            # Text like "open_project <path>.xpr" inside an error message is not a project.
+            return stem if re.fullmatch(r"[A-Za-z0-9_.\-]+", stem) else None
         m = _CREATE_PROJECT_RE.search(command)
-        if m:
-            name = m.group(1).strip()
-            # Avoid matching flag names like "-part"
-            if not name.startswith("-"):
-                return name
+        if not m:
+            return None
+        # First word that is neither a flag nor a flag's value. Boolean flags take no value
+        # ("create_project -force name dir" must give "name", not "dir").
+        words = command[m.start():].split("\n", 1)[0].split()[1:]
+        i = 0
+        while i < len(words):
+            w = words[i]
+            if w.startswith("-"):
+                i += 1 if w.lower() in _BOOL_FLAGS else 2
+                continue
+            name = w.strip("{}\"'")
+            return name if re.fullmatch(r"[A-Za-z0-9_-]+", name) else None
         return None
 
     # ------------------------------------------------------------------ #

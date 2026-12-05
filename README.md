@@ -117,7 +117,7 @@ service or API key is used.
 ## Tools
 
 ### Session
-- `start_session(vivado_path?, show_window?, project?, host?, port?)`: attach to a running Vivado or launch one. `show_window=true` opens a visible Vivado console.
+- `start_session(vivado_path?, show_window?, project?, host?, port?)`: attach to a running Vivado or launch one. `show_window=true` opens a window that shows Vivado's console output live (a read-only view of the console log; closing it does not stop Vivado, calling `start_session` again reopens it).
 - `run_tcl_command(command, wait=60)`: run Tcl as a **background job** and wait up to `wait` seconds. If it finishes, you get the full result; if not, you get `status: running` and a `job_id` while Vivado keeps going (starts/attaches a session if needed).
 - `job_status(job_id?, wait=0)`: collect a job's outcome (default: the most recent job). `wait=N` blocks up to N seconds. While running it returns `elapsed_s` and the console so far.
 - `console_tail(lines=100)`: last N lines of Vivado's transcript. Only reads the log file, so it works **while a long command is still running**.
@@ -150,6 +150,54 @@ Operating rules (Vivado's Tcl loop is single-threaded):
 - `program_device(bitstream?, device?, probes?, run="impl_1", target?, hw_server_url?)`: program the FPGA over JTAG. Without `bitstream` it uses the newest `.bit` of the open project's `impl_1` run and reports `run_status` / `run_needs_refresh`. The ARM debug port is skipped automatically; `device` / `target` are only needed for multi-FPGA chains or several cables. Returns `done: true` when the design is running. Programming is volatile; flash and SD card are not touched.
 
 Both run as background jobs like `run_tcl_command` (`status: running` + `job_id` if the connect takes longer than `wait`).
+
+### Zynq SoC: ARM + FPGA without Tcl (ZedBoard)
+Tools for the full "ARM talks to my logic over AXI" flow (e.g. a university SoPC lab). The agent
+passes plain arguments; the tools generate the Vivado Tcl, Vitis Python and XSDB scripts.
+Full walkthrough for the agent: `vivado_guide('zynq-soc')`.
+
+| Tool | What it does |
+|------|--------------|
+| `create_soc_project` | Project for a board (zedboard, zc702, zc706); installs board files if missing |
+| `open_soc_project` | Open an existing `.xpr` (board files set up first); returns the design overview |
+| `create_zynq_system` | Block design + PS7 with board preset; choose PS peripherals (ENET0, UART1, TTC0 ...) and FCLK0 |
+| `add_ip_to_design` | Add an IP, wire it to the ARM (AXI automation), board interfaces (`leds_8bits` ...), external pins, extra IP repos |
+| `create_axi_ip` | Wrap your Verilog/SV/VHDL module as an AXI4-Lite IP: ports -> registers / external pins; packages, adds, returns a C header |
+| `connect_design` | Manual connections and external ports |
+| `add_constraints` | Add / replace `.xdc` files; lists the wrapper's top-level ports (exact names, `*_io` for tri-state) and which still lack a pin |
+| `get_design_info` | Cells, ports, pin-constraint status, address map, runs, XSAs; `cell=` lists an IP's parameters |
+| `build_hardware` / `hardware_build_status` | Validate, check every port has a pin, wrapper, start synth+impl+bitstream; poll (timing, run warnings); export the `.xsa` |
+| `create_arm_platform` | Vitis platform/BSP from the `.xsa` (standalone or FreeRTOS, libs such as `lwip220`) |
+| `create_arm_app` / `build_arm_app` | App from a template (hello_world, lwip_echo_server ...) with your C files; compile errors as `file:line` |
+| `run_on_arm` | JTAG: reset, bitstream, ps7_init, download and run the ELF (XSDB) |
+| `arm_memory` / `arm_state` | Read/write registers over JTAG; run state, PC, backtrace |
+| `uart_monitor` | Serial console: list / open / read / write / close |
+
+- Vivado tools are jobs of the session; Vitis and XSDB run as separate processes (their whole
+  process tree is removed afterwards, so no Vitis server keeps the workspace locked). Every wait
+  is capped at 240 s; longer work returns `status: running` + `job_id` for `job_status`.
+- Lab code written for the old SDK compiles unchanged: a generated, force-included
+  `vmcp_compat.h` maps `XPAR_<X>_DEVICE_ID` / `XPAR_<IP>_S00_AXI_BASEADDR` /
+  `XPAR_PS7_GPIO_0_DEVICE_ID` to the 2025.2 `XPAR_<X>_BASEADDR` names.
+- The UART is drained continuously into a bounded buffer with repeated lines collapsed, so a
+  program that prints in a loop cannot stall the board or flood the agent.
+- **Watch the UART live yourself:** when a port is opened (`uart_monitor(action="open")` or
+  `run_on_arm(uart_port=...)`), a terminal window titled "UART COM3 (live)" opens on your screen
+  and shows the board's output as it arrives: one window per port, kept across MCP server
+  restarts, reopened by the next open if you closed it. Turn it off with
+  `VIVADO_MCP_UART_VIEWER=0` (or `viewer=false`). Every received line is also appended,
+  timestamped, to `~/.vivado_mcp/logs/uart/uart_<port>.log`; to watch it from another terminal
+  (several can watch at once):
+
+  ```powershell
+  Get-Content -Wait -Tail 50 -Encoding UTF8 "$env:USERPROFILE\.vivado_mcp\logs\uart\uart_COM3.log"
+  ```
+
+  Don't open the COM port in PuTTY / Tera Term at the same time: Windows allows one program
+  per port and the server holds it. Repeated lines are collapsed; writing pauses after 10 MB
+  per open.
+- Needs Vitis (same version as Vivado; found next to Vivado or via `VITIS_BIN`) and, for the
+  UART, the `arm` extra: `uv sync --extra arm` (pyserial).
 
 ### Simulation and artifact inspection
 - `close_simulation`: clear active simulation snapshots before a rerun.

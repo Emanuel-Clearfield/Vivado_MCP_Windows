@@ -68,24 +68,19 @@ def test_session_show_window_flags(tmp_path):
     assert windowed.project == "uart_core"
 
 
-def test_native_visible_batch_launch_uses_console_wrapper(monkeypatch, tmp_path):
+def test_visible_launch_gives_vivado_no_console(monkeypatch, tmp_path):
+    # The window is a viewer of the console log, never Vivado's own console: launch_runs'
+    # child processes broke that console (raw mode, looked frozen) and a click froze Vivado.
     session = VivadoNativeTCPSession(
         vivado_path=r"C:\Xilinx\Vivado\2025.2\bin\vivado.bat",
         show_window=True,
         log_dir=str(tmp_path),
     )
-
     monkeypatch.setattr("vivado_mcp.vivado_native_tcp_session.os.name", "nt")
-    monkeypatch.setenv("COMSPEC", r"C:\Windows\System32\cmd.exe")
-
     command = session._launch_command()
-
-    assert command[:3] == [r"C:\Windows\System32\cmd.exe", "/d", "/c"]
-    assert command[3].startswith("call ")
-    assert command[3].endswith(">CON 2>&1")
-    assert "vivado.bat" in command[3]
-    assert "-source" in command[3]
-    assert "-log" in command[3]
+    assert command[0].endswith("vivado.bat")
+    assert not any(">CON" in part for part in command)
+    assert "-log" in command
 
 
 def test_native_headless_launch_does_not_use_console_wrapper(monkeypatch, tmp_path):

@@ -258,8 +258,14 @@ proc vss_exec {chan addr port id cmd} {
         return
     }
 
-    # Echo for people watching the Vivado window / log (outside the markers).
-    puts stdout "Vivado% $cmd"
+    # Echo for people watching the Vivado window / log (outside the markers). Long scripts
+    # (the design tools send ~250 lines) are shortened; the session log keeps the full text.
+    set lines [split [string trim $cmd] "\n"]
+    if {[llength $lines] > 5} {
+        puts stdout "Vivado% [lindex $lines 0] ... ([llength $lines] lines)"
+    } else {
+        puts stdout "Vivado% $cmd"
+    }
     puts stdout "@@VSS-BEGIN $id@@"
     flush stdout
 
