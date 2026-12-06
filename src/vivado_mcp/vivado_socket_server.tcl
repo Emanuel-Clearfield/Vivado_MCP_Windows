@@ -13,6 +13,18 @@
 #                              the same value in its "token" field, otherwise it
 #                              is rejected and the connection is closed.
 #   VIVADO_TCL_SERVER_VERBOSE  1 = print client connect/disconnect lines
+#   VIVADO_TCL_SERVER_GUI      1 = GUI mode (automatic when Vivado runs as the GUI)
+#
+# GUI mode: offer an already open Vivado GUI to the agent
+# --------------------------------------------------------
+# In the GUI's Tcl Console:   source -notrace <this file>
+# The server then lives in the GUI's own event loop (no vwait, the GUI stays usable),
+# picks a free port and a random token itself, and writes
+# ~/.vivado_mcp/logs/gui_session.json (host, port, token, pid, console_log = the GUI's
+# vivado.log), where the MCP's start_session finds it. An "exit" request (stop_session)
+# only closes the server: the GUI keeps running. `vss_shutdown` does the same by hand;
+# sourcing the file again restarts the server. While an agent command runs, the GUI is
+# frozen (one Tcl thread): clicks made meanwhile are replayed afterwards and may fail.
 #
 # Ready signal
 # ------------
@@ -58,10 +70,44 @@ proc vss_env {name default} {
     return $default
 }
 
+# GUI mode. The MCP launcher always sets VIVADO_TCL_SERVER_GUI=0. Sourced by hand, it is
+# GUI mode unless Vivado says it runs in tcl/batch mode: a vwait in the GUI would freeze it.
+if {[info exists ::env(VIVADO_TCL_SERVER_GUI)]} {
+    set ::vss_gui [expr {$::env(VIVADO_TCL_SERVER_GUI) ? 1 : 0}]
+} elseif {![catch {set ::rdi::mode} _vss_mode] && $_vss_mode in {tcl batch}} {
+    set ::vss_gui 0
+} else {
+    set ::vss_gui 1
+}
+
+# Sourced again (GUI mode): close the previous server first.
+if {[info exists ::vss_server_sock]} {
+    foreach _vss_c $::vss_clients { catch {close $_vss_c} }
+    catch {close $::vss_server_sock}
+    unset ::vss_server_sock
+}
+
+proc vss_make_token {} {
+    # Nobody passes us a token in GUI mode. Tcl has no crypto RNG, so mix several
+    # varying sources; the token only has to defeat blind cross-protocol requests.
+    set seed [expr {([clock microseconds] ^ ([pid] << 16) ^ [clock clicks] ^ [info cmdcount]) & 0x7fffffff}]
+    expr {srand($seed)}
+    set t ""
+    for {set i 0} {$i < 32} {incr i} { append t [format %x [expr {int(rand() * 16)}]] }
+    return $t
+}
+
 set ::vss_host    [vss_env VIVADO_TCL_SERVER_HOST 127.0.0.1]
 set ::vss_port    [vss_env VIVADO_TCL_SERVER_PORT 9877]
 set ::vss_token   [vss_env VIVADO_TCL_SERVER_TOKEN ""]
 set ::vss_verbose [vss_env VIVADO_TCL_SERVER_VERBOSE 0]
+if {$::vss_gui} {
+    # Never reuse inherited port/token variables (they may be the MCP's own Vivado's or
+    # left over in this interpreter): always a free port and a fresh token.
+    set ::vss_host 127.0.0.1
+    set ::vss_port 0
+    set ::vss_token [vss_make_token]
+}
 
 # Line buffering keeps our own output in order with Vivado's message stream.
 catch {fconfigure stdout -buffering line}
@@ -236,10 +282,12 @@ proc vss_client_readable {chan addr port} {
         ping {
             set ver ""
             catch {set ver [version -short]}
-            vss_send $chan "{\"status\": \"ok\", \"pong\": true, \"pid\": [pid], \"version\": \"[vss_json_escape $ver]\"}"
+            set gui [expr {$::vss_gui ? "true" : "false"}]
+            vss_send $chan "{\"status\": \"ok\", \"pong\": true, \"pid\": [pid], \"version\": \"[vss_json_escape $ver]\", \"gui\": $gui}"
         }
         exit {
-            vss_send $chan [vss_ok_json $id "Vivado shutting down." 0]
+            set msg [expr {$::vss_gui ? "Agent server closed; the Vivado GUI keeps running." : "Vivado shutting down."}]
+            vss_send $chan [vss_ok_json $id $msg 0]
             after 200
             vss_shutdown
         }
@@ -270,11 +318,17 @@ proc vss_exec {chan addr port id cmd} {
     flush stdout
 
     # Run in the global scope. rc: 0 ok, 1 error, 2 `return`, 3 break, 4 continue.
+    set t0 [clock milliseconds]
     set rc [catch {uplevel #0 $cmd} result]
 
     flush stdout
     flush stderr
     puts stdout "@@VSS-END $id@@"
+    set ms [expr {[clock milliseconds] - $t0}]
+    if {$::vss_gui && $ms >= 2000} {
+        # Tell the GUI user why Vivado did not respond.
+        puts stdout "\[agent\] command took [format %.1f [expr {$ms / 1000.0}]] s (the GUI was busy meanwhile)"
+    }
     flush stdout
 
     if {$rc == 0 || $rc == 2} {
@@ -327,11 +381,59 @@ proc vss_accept {chan addr port} {
 # -- Graceful shutdown ---------------------------------------------------------
 
 proc vss_shutdown {} {
+    foreach chan $::vss_clients { catch {close $chan} }
+    set ::vss_clients {}
+    catch {close $::vss_server_sock}
+    catch {unset ::vss_server_sock}
+    if {$::vss_gui} {
+        # The GUI is the user's: only stop serving the agent.
+        catch {file delete [vss_gui_state_path]}
+        puts stdout "VivadoTCLServer: agent connection closed (the GUI keeps running)."
+        flush stdout
+        return
+    }
     puts stdout "VivadoTCLServer: shutting down."
     flush stdout
-    foreach chan $::vss_clients { catch {close $chan} }
-    catch {close $::vss_server_sock}
     catch {exit}
+}
+
+# -- GUI mode: state file for the MCP ------------------------------------------
+
+proc vss_gui_state_path {} {
+    if {[info exists ::env(VIVADO_MCP_LOG_DIR)] && $::env(VIVADO_MCP_LOG_DIR) ne ""} {
+        set dir $::env(VIVADO_MCP_LOG_DIR)
+    } elseif {[info exists ::env(USERPROFILE)]} {
+        set dir [file join $::env(USERPROFILE) .vivado_mcp logs]
+    } else {
+        set dir [file join $::env(HOME) .vivado_mcp logs]
+    }
+    return [file join $dir gui_session.json]
+}
+
+proc vss_gui_log_path {} {
+    # The GUI writes vivado.log into its start directory; Vivado knows the name.
+    if {[catch {file normalize [::rdi::get_log_filename]} path] || ![file isfile $path]} {
+        return ""
+    }
+    return $path
+}
+
+proc vss_write_gui_state {port} {
+    set path [vss_gui_state_path]
+    set log [vss_gui_log_path]
+    set fields [list \
+        "\"host\": \"[vss_json_escape $::vss_host]\"" \
+        "\"port\": $port" \
+        "\"token\": \"[vss_json_escape $::vss_token]\"" \
+        "\"pid\": [pid]" \
+        "\"console_log\": \"[vss_json_escape $log]\"" \
+        "\"gui\": true" \
+        "\"started_at\": [clock seconds]"]
+    file mkdir [file dirname $path]
+    set f [open $path w]
+    puts $f "\{[join $fields {, }]\}"
+    close $f
+    return $log
 }
 
 # -- Start the server and emit the ready signal --------------------------------
@@ -341,10 +443,25 @@ if {[catch {
 } err]} {
     puts stdout "{\"status\": \"error\", \"message\": \"[vss_json_escape $err]\"}"
     flush stdout
+} elseif {$::vss_gui} {
+    set _vss_port [lindex [fconfigure $::vss_server_sock -sockname] 2]
+    if {[catch {vss_write_gui_state $_vss_port} _vss_log]} {
+        puts stdout "VivadoTCLServer: could not write [vss_gui_state_path]: $_vss_log"
+    } else {
+        puts stdout "VivadoTCLServer: this Vivado GUI is open to the agent (port $_vss_port)."
+        puts stdout "  The agent connects with start_session. Stop with: vss_shutdown"
+        if {$_vss_log eq ""} {
+            puts stdout "  No log file found: the agent will not see Vivado's INFO/WARNING messages."
+        }
+    }
+    flush stdout
 } else {
     puts stdout "{\"status\": \"ready\", \"host\": \"$::vss_host\", \"port\": $::vss_port, \"pid\": [pid]}"
     flush stdout
 }
 
-# Keep the Tcl event loop running so fileevent callbacks fire.
-vwait ::_vss_never
+# Batch/tcl mode: keep the Tcl event loop running so fileevent callbacks fire.
+# GUI mode: the GUI's own event loop serves the socket (vwait would freeze it).
+if {!$::vss_gui} {
+    vwait ::_vss_never
+}

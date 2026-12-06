@@ -26,8 +26,11 @@ Session lifecycle
 * ``start()`` first tries to **attach** to a Vivado left running by an earlier MCP
   process (state file ``native_session.json`` holds host/port/token/log path).
   Only if nothing answers does it launch a new Vivado.
-* ``stop()`` asks Vivado to exit. If a command is in flight and we own the process,
-  the process is killed instead (the only way to cancel a running Vivado command).
+* ``stop()`` asks Vivado to exit. If it is running a command (or does not exit), its
+  whole process tree is killed by pid, also for an attached Vivado (killing is the only way
+  to cancel a running Vivado command). The state file is only removed once the port is closed.
+* A command that timed out leaves Vivado busy: ``_hung`` remembers it, ``status()`` reports
+  it, and new commands are refused with a clear message until Vivado answers a ping again.
 
 Window visibility
 -----------------
@@ -42,7 +45,6 @@ neither, and closing it does not stop Vivado.
 
 from __future__ import annotations
 
-import collections
 import itertools
 import json
 import os
@@ -137,10 +139,16 @@ class VivadoNativeTCPSession:
         log_dir: str | None = None,
         project: str | None = None,
         console_settle: float = 3.0,
+        gui: bool | None = None,
     ) -> None:
         self.vivado_path = self._resolve_vivado_path(vivado_path)
         self.host = host or os.environ.get(_HOST_ENV, DEFAULT_HOST)
         self.port = int(port or os.environ.get(_PORT_ENV, DEFAULT_PORT))
+        self._own_host, self._own_port = self.host, self.port  # restored after a GUI detach
+        # None: attach to a Vivado GUI that offers itself, else as before (attach/launch);
+        # True: only a GUI, never launch; False: never use a GUI.
+        self.gui_mode = gui
+        self.is_gui = False  # attached to the user's Vivado GUI right now
         self.startup_timeout = startup_timeout
         self.command_timeout = command_timeout
         self.tcl_script = Path(tcl_script) if tcl_script else _TCL_SCRIPT
@@ -151,6 +159,7 @@ class VivadoNativeTCPSession:
         self._log_dir = log_dir
         self._base_dir = Path(log_dir) if log_dir else get_default_log_dir()
         self._state_path = self._base_dir / "native_session.json"
+        self._gui_state_path = self._base_dir / "gui_session.json"  # written by the GUI's Tcl
 
         self._life = threading.Lock()  # start / stop
         self._cmd = threading.Lock()  # one command at a time
@@ -170,11 +179,7 @@ class VivadoNativeTCPSession:
         self._started_at: float | None = None
         self._commands_run = 0
         self._logger: SessionLogger | None = None
-
-        self._pump: threading.Thread | None = None
-        self._ready_evt = threading.Event()
-        self._ready_msg: dict | None = None
-        self._stdout_tail: collections.deque[str] = collections.deque(maxlen=200)
+        self._hung: dict | None = None  # a timed-out command Vivado may still be running
 
     # ------------------------------------------------------------------ #
     # Static helpers
@@ -259,7 +264,9 @@ class VivadoNativeTCPSession:
     # Transport
     # ------------------------------------------------------------------ #
 
-    def _ping(self, token: str | None, timeout: float = 2.0) -> tuple[str, dict]:
+    def _ping(
+        self, token: str | None, timeout: float = 2.0, addr: tuple[str, int] | None = None
+    ) -> tuple[str, dict]:
         """
         Probe the server. Returns ``(state, info)`` where state is
         ``ok`` (answered), ``busy`` (accepted but still running a command),
@@ -270,7 +277,7 @@ class VivadoNativeTCPSession:
             payload["token"] = token
         line = (json.dumps(payload) + "\n").encode(_ENCODING)
         try:
-            sock = socket.create_connection((self.host, self.port), timeout=timeout)
+            sock = socket.create_connection(addr or (self.host, self.port), timeout=timeout)
         except OSError:
             return "down", {}
         try:
@@ -354,7 +361,7 @@ class VivadoNativeTCPSession:
             project=self.project,
         )
 
-    def _try_attach(self) -> bool:
+    def _try_attach(self, open_window: bool = True) -> bool:
         """Adopt a Vivado server left running by an earlier MCP process."""
         state = self._read_state()
         if not state:
@@ -374,15 +381,95 @@ class VivadoNativeTCPSession:
             self._console = ConsoleLog(log_path)
             self._console.skip_to_end()
         self._init_logger(self._vivado_pid)
-        self._open_window()
+        if status == "busy":  # it does not answer: still running a command we did not send
+            self._hung = {"since": time.time(), "command": "(unknown: started before attach)"}
+        if open_window:
+            self._open_window()
         return True
 
-    def start(self) -> None:
-        """Attach to a running server if there is one, otherwise launch Vivado."""
+    # ------------------------------------------------------------------ #
+    # GUI mode: the user's own Vivado GUI, offered by sourcing the server script there
+    # ------------------------------------------------------------------ #
+
+    def gui_source_command(self) -> str:
+        """The Tcl line the user runs in the GUI's Tcl Console to offer it to the agent."""
+        return f"source -notrace {{{self.tcl_script.resolve().as_posix()}}}"
+
+    def _read_gui_state(self) -> dict | None:
+        try:
+            state = json.loads(self._gui_state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(state, dict) or not state.get("token") or not state.get("port"):
+            return None
+        return state
+
+    def gui_offered(self) -> dict | None:
+        """The GUI state if a Vivado GUI currently serves the agent (answers a ping)."""
+        state = self._read_gui_state()
+        if not state:
+            return None
+        addr = (state.get("host") or DEFAULT_HOST, int(state["port"]))
+        status, info = self._ping(state["token"], addr=addr)
+        if status not in ("ok", "busy"):
+            return None
+        return {**state, "_status": status, "_info": info}
+
+    def _try_attach_gui(self) -> bool:
+        """Adopt the user's Vivado GUI (never launched or killed by us)."""
+        state = self.gui_offered()
+        if not state:
+            if self._read_gui_state() is not None:
+                try:
+                    self._gui_state_path.unlink()  # stale: that GUI closed or stopped serving
+                except OSError:
+                    pass
+            return False
+        self.host, self.port = state.get("host") or DEFAULT_HOST, int(state["port"])
+        self._token = state["token"]
+        self._attached = True
+        self.is_gui = True
+        self.window_state = "gui"
+        self._vivado_pid = state["_info"].get("pid") or state.get("pid")
+        self._started_at = time.time()
+        log_path = state.get("console_log")
+        if log_path and Path(log_path).is_file():
+            self._console = ConsoleLog(log_path)
+            self._console.skip_to_end()
+        self._init_logger(self._vivado_pid)
+        if state["_status"] == "busy":  # the GUI is running something (the user's command?)
+            self._hung = {"since": time.time(), "command": "(the GUI is busy: started before attach)"}
+        return True
+
+    def gui_lost_message(self) -> str:
+        return (
+            f"The user's Vivado GUI (pid {self._vivado_pid}) that the agent was connected to "
+            "is gone (closed, or vss_shutdown). Nothing was switched to another Vivado. "
+            "Call start_session() to continue in the MCP's own Vivado (it does not have the "
+            "GUI's project open), or ask the user to reopen the GUI and run in its Tcl Console: "
+            f"{self.gui_source_command()}"
+        )
+
+    def start(self, implicit: bool = False) -> None:
+        """Attach to a Vivado GUI that offers itself, else to a running server, else launch.
+
+        implicit=True (a tool needs Vivado, not start_session): if the user's GUI we were
+        connected to is gone, raise instead of silently continuing in another Vivado.
+        """
         with self._life:
             if self.is_alive():
                 return
+            if implicit and self.is_gui:
+                raise VivadoNativeTCPError(self.gui_lost_message())
             self._reset_runtime()
+            if self.gui_mode is not False and self._try_attach_gui():
+                return
+            if self.gui_mode:
+                raise VivadoNativeTCPError(
+                    "No Vivado GUI is open to the agent. In the Vivado GUI's Tcl Console run:\n"
+                    f"  {self.gui_source_command()}\n"
+                    "then call start_session(gui=true) again."
+                )
             if self._try_attach():
                 return
             self._launch()
@@ -409,12 +496,13 @@ class VivadoNativeTCPSession:
         env[_HOST_ENV] = self.host
         env[_PORT_ENV] = str(self.port)
         env[_TOKEN_ENV] = self._token
+        env["VIVADO_TCL_SERVER_GUI"] = "0"  # our launch: block in vwait, exit on "exit"
 
-        # Visible mode: output to NUL (the -log file has all of it, the viewer window shows
-        # that file), so nothing can block Vivado's writes, even after this process exits.
-        stdin = subprocess.DEVNULL
-        stdout = subprocess.DEVNULL if self.show_window else subprocess.PIPE
-        stderr = subprocess.DEVNULL if self.show_window else subprocess.STDOUT
+        # Output to NUL in both modes: the -log file has all of it (the viewer window shows
+        # that file). A pipe to this process breaks when the MCP server restarts, and the
+        # processes launch_runs starts inherit the broken handle: runs then stay "Queued"
+        # forever (seen on 2025.2). NUL stays valid for Vivado's whole life.
+        stdin = stdout = stderr = subprocess.DEVNULL
 
         def popen(flags: int) -> subprocess.Popen:
             return subprocess.Popen(
@@ -423,8 +511,6 @@ class VivadoNativeTCPSession:
                 stdin=stdin,
                 stdout=stdout,
                 stderr=stderr,
-                encoding="utf-8" if not self.show_window else None,
-                errors="replace" if not self.show_window else None,
                 close_fds=True,
                 creationflags=flags,
                 env=env,
@@ -449,10 +535,7 @@ class VivadoNativeTCPSession:
 
         self._started_at = time.time()
         try:
-            if self.show_window:
-                self._wait_for_socket()
-            else:
-                self._wait_for_ready()
+            self._wait_for_socket()
         except Exception:
             if self._proc is not None and self._proc.poll() is None:
                 self._kill_tree()
@@ -468,8 +551,8 @@ class VivadoNativeTCPSession:
 
     def _open_window(self) -> None:
         """show_window: a window that follows the console log live (one per log file)."""
-        if not self.show_window or self._console is None:
-            return
+        if not self.show_window or self._console is None or self.is_gui:
+            return  # (the user's GUI already shows its Tcl Console)
         from vivado_mcp.winproc import open_log_window  # noqa: PLC0415
 
         self.window_state = open_log_window(
@@ -513,32 +596,104 @@ class VivadoNativeTCPSession:
         except subprocess.TimeoutExpired:
             pass
 
-    def stop(self) -> None:
+    def stop(self) -> dict:
         """
-        Ask Vivado to exit. If a command is running and we own the process the
-        process is killed (the only way to cancel a running Vivado command).
+        Stop Vivado: ask it to exit; if it is busy (a command running or timed out) or does
+        not exit within 15 s, kill its whole process tree. Works for a launched AND an
+        attached Vivado (also one an earlier MCP process left running and that this one has
+        not attached to yet).
+
+        Returns ``{"stopped": bool, "how": "exit" | "killed" | "not_running", "pid": ...}``;
+        with ``stopped`` false the state file is kept so a later stop can retry.
         """
         with self._life:
-            if not self.is_alive():
+            if self.is_gui:
+                return self._detach_gui()
+            if not self.is_alive() and not self._try_attach(open_window=False):
                 self._finish()
-                return
-            if self._proc is not None and self._inflight:
-                self._kill_tree()
+                return {"stopped": True, "how": "not_running", "pid": None}
+            pid = self._vivado_pid or (self._proc.pid if self._proc else None)
+            how = "exit"
+            if self._inflight or self._hung is not None:
+                how = "killed"
             else:
                 try:
                     self._send_raw({"op": "exit"}, timeout=10)
                 except VivadoNativeTCPError:
-                    pass
-                if self._proc is not None:
-                    try:
-                        self._proc.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        self._kill_tree()
-                else:
-                    deadline = time.time() + 15
-                    while time.time() < deadline and self._ping(self._token, 1.0)[0] != "down":
-                        time.sleep(0.3)
+                    how = "killed"
+                if how == "exit" and not self._wait_down(15):
+                    how = "killed"
+            if how == "killed":
+                self._kill_tree()
+                self._kill_pid(self._vivado_pid)
+            if not self._wait_down(20):
+                return {
+                    "stopped": False, "how": how, "pid": pid,
+                    "error": f"Vivado (pid {pid}) still answers on port {self.port} after "
+                             "the kill. Close it in the Task Manager, then start_session.",
+                }  # fmt: skip
             self._finish()
+            return {"stopped": True, "how": how, "pid": pid}
+
+    def _detach_gui(self) -> dict:
+        """stop() for the user's GUI: close the agent server in it, never kill Vivado."""
+        pid = self._vivado_pid
+        if self._inflight or self._still_hung():
+            return {
+                "stopped": False, "how": "gui", "pid": pid,
+                "error": "The Vivado GUI is still running a command, and it is the user's "
+                         "Vivado, so it is not killed. Wait for it (job_status / "
+                         "session_status), then call stop_session again.",
+            }  # fmt: skip
+        try:
+            self._send_raw({"op": "exit"}, timeout=10)
+        except VivadoNativeTCPError:
+            pass  # already closed in the GUI
+        self._wait_down(5)
+        try:
+            self._gui_state_path.unlink()  # (the GUI deletes it too)
+        except OSError:
+            pass
+        if self._logger:
+            self._logger.log_session_end()
+            self._logger = None
+        self._reset_runtime()
+        return {
+            "stopped": True, "how": "detached", "pid": pid,
+            "note": "The Vivado GUI keeps running; the agent connection in it is closed. To "
+                    f"connect again, run in its Tcl Console: {self.gui_source_command()}",
+        }  # fmt: skip
+
+    def _kill_pid(self, pid: int | None) -> None:
+        """Kill a process tree by pid (an attached Vivado has no Popen handle)."""
+        if not pid:
+            return
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    capture_output=True,
+                    timeout=20,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        else:
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+            except (OSError, ProcessLookupError):
+                pass
+
+    def _wait_down(self, seconds: float) -> bool:
+        """True once the socket is closed (and our launched process, if any, has exited)."""
+        deadline = time.time() + seconds
+        while True:
+            proc_done = self._proc is None or self._proc.poll() is not None
+            if proc_done and self._ping(self._token, 1.0)[0] == "down":
+                return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.3)
 
     def _reset_runtime(self) -> None:
         self._proc = None
@@ -548,9 +703,11 @@ class VivadoNativeTCPSession:
         self._console = None
         self._console_path = None
         self._started_at = None
-        self._ready_evt = threading.Event()
-        self._ready_msg = None
-        self._stdout_tail.clear()
+        self._hung = None
+        if self.is_gui:
+            self.is_gui = False
+            self.window_state = None
+            self.host, self.port = self._own_host, self._own_port
 
     def _finish(self) -> None:
         if self._logger:
@@ -563,60 +720,15 @@ class VivadoNativeTCPSession:
     # Startup detection
     # ------------------------------------------------------------------ #
 
-    def _pump_stdout(self, proc: subprocess.Popen) -> None:
-        """Read Vivado's stdout for its whole life (keeps the pipe from filling)."""
-        evt = self._ready_evt
-        try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                stripped = line.strip()
-                self._stdout_tail.append(stripped)
-                if not evt.is_set() and stripped.startswith("{") and '"status"' in stripped:
-                    try:
-                        msg = json.loads(stripped)
-                    except json.JSONDecodeError:
-                        continue
-                    self._ready_msg = msg
-                    evt.set()
-        except (OSError, ValueError):
-            pass
-        finally:
-            evt.set()  # EOF / exit also wakes the waiter
-
-    def _wait_for_ready(self) -> None:
-        """Headless: wait for the JSON ready line printed by the Tcl script."""
-        assert self._proc and self._proc.stdout
-        self._pump = threading.Thread(
-            target=self._pump_stdout, args=(self._proc,), name="vivado-stdout-pump", daemon=True
-        )
-        self._pump.start()
-
-        deadline = time.time() + self.startup_timeout
-        while not self._ready_evt.wait(0.25):
-            if time.time() > deadline:
-                raise VivadoNativeTCPError(
-                    f"Startup timeout ({self.startup_timeout}s) waiting for the Vivado TCL "
-                    "server ready signal.\n" + "\n".join(self._stdout_tail)
-                )
-
-        msg = self._ready_msg
-        if msg is None:
-            raise VivadoNativeTCPError(
-                "Vivado exited before emitting a ready signal.\n" + "\n".join(self._stdout_tail)
-            )
-        if msg.get("status") == _READY_STATUS:
-            self._vivado_pid = msg.get("pid")
-            return
-        raise VivadoNativeTCPError(
-            f"Vivado TCL server failed to start: {msg.get('message', 'unknown error')}"
-        )
-
     def _wait_for_socket(self) -> None:
-        """Visible window: no stdout pipe, so poll the socket with an authenticated ping."""
+        """No stdout pipe: poll the socket with an authenticated ping until it answers."""
         deadline = time.time() + self.startup_timeout
         while time.time() < deadline:
             if not self.is_alive():
-                raise VivadoNativeTCPError("Vivado process terminated unexpectedly during startup.")
+                raise VivadoNativeTCPError(
+                    "Vivado exited during startup. Last lines of its console log:\n"
+                    + self._log_tail()
+                )
             state, info = self._ping(self._token, timeout=1.0)
             if state == "ok":
                 self._vivado_pid = info.get("pid")
@@ -628,8 +740,15 @@ class VivadoNativeTCPSession:
             time.sleep(0.5)
         raise VivadoNativeTCPError(
             f"Timed out waiting for Vivado TCP socket on {self.host}:{self.port} "
-            f"after {self.startup_timeout}s."
+            f"after {self.startup_timeout}s. Last lines of its console log:\n" + self._log_tail()
         )
+
+    def _log_tail(self, lines: int = 15) -> str:
+        try:
+            text = self._console_path.read_text(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except (OSError, AttributeError):
+            return "(no console log)"
+        return "\n".join(text.splitlines()[-lines:])
 
     # ------------------------------------------------------------------ #
     # Command execution
@@ -669,6 +788,28 @@ class VivadoNativeTCPSession:
     def _require_alive(self) -> None:
         if not self.is_alive():
             raise VivadoNativeTCPError("No active Vivado session. Call start() first.")
+        if self._still_hung():
+            h = self._hung or {}
+            raise VivadoBusyError(
+                f"Vivado is still running a command that timed out "
+                f"{time.time() - h.get('since', time.time()):.0f}s ago: "
+                f"{str(h.get('command', ''))[:120]!r}. It will not answer until that finishes. "
+                f"Wait (session_status shows when it is free) or {self._cancel_hint()}."
+            )
+
+    def _cancel_hint(self) -> str:
+        if self.is_gui:
+            return "wait: this is the user's Vivado GUI, the agent cannot kill it"
+        return "stop_session to kill it"
+
+    def _still_hung(self) -> bool:
+        """After a timeout: True while Vivado does not answer a ping (clears the mark)."""
+        if self._hung is None or self._inflight:
+            return False
+        if self._ping(self._token, 1.5)[0] == "ok":
+            self._hung = None
+            return False
+        return True
 
     def _busy_message(self) -> str:
         with self._jobs_lock:
@@ -679,7 +820,7 @@ class VivadoNativeTCPSession:
                 f"Vivado is busy running job {j['id']} "
                 f"({time.monotonic() - j['started']:.0f}s so far): {j['command'][:120]!r}. "
                 "Vivado runs one command at a time. Poll job_status or console_tail, "
-                "or stop_session to kill it."
+                f"or {self._cancel_hint()}."
             )
         return "Vivado is busy running another command."
 
@@ -697,6 +838,7 @@ class VivadoNativeTCPSession:
                         {"op": "exec", "id": cmd_id, "command": command}, timeout=timeout
                     )
                 except VivadoTimeoutError:
+                    self._hung = {"since": time.time(), "command": command}
                     partial = self._console.partial(cmd_id) if self._console else ""
                     envelope = {
                         "status": "timeout",
@@ -708,7 +850,7 @@ class VivadoNativeTCPSession:
                         "error": (
                             f"Timed out after {timeout}s. Vivado is probably STILL running this "
                             "command and will not answer other commands until it finishes; "
-                            "use console_tail to follow progress."
+                            f"use console_tail to follow progress, or {self._cancel_hint()}."
                         ),
                         "code": None,
                     }
@@ -730,6 +872,7 @@ class VivadoNativeTCPSession:
                         if self._console
                         else {"text": "", "complete": False, "truncated": False}
                     )
+                    self._hung = None
                     ok = response.get("status") == "ok"
                     envelope = {
                         "status": "ok" if ok else "error",
@@ -863,12 +1006,26 @@ class VivadoNativeTCPSession:
     # Introspection
     # ------------------------------------------------------------------ #
 
+    def _own_vivado_running(self) -> tuple[int | None, str] | None:
+        """(pid, idle|busy) of a Vivado the MCP launched (state file) that still answers."""
+        state = self._read_state()
+        if not state or state.get("host") != self._own_host:
+            return None
+        if int(state.get("port", 0)) != self._own_port:
+            return None
+        st, _ = self._ping(state.get("token"), 1.5, addr=(self._own_host, self._own_port))
+        if st not in ("ok", "busy"):
+            return None
+        return state.get("pid"), ("busy" if st == "busy" else "idle")
+
     def status(self) -> dict:
         uptime = time.time() - self._started_at if self._started_at else 0.0
+        alive = self.is_alive()
+        hung = alive and self._still_hung()
         base = {
-            "alive": self.is_alive(),
+            "alive": alive,
             "attached": self._attached,
-            "busy": self._inflight,
+            "busy": self._inflight or hung,
             "running_job": self.running_job(),
             "vivado_path": self.vivado_path,
             "pid": self._proc.pid if self._proc else self._vivado_pid,
@@ -881,6 +1038,35 @@ class VivadoNativeTCPSession:
             "project": self._logger.project if self._logger else self.project,
             "console_log": str(self._console.path) if self._console else None,
         }
+        if hung and self._hung:
+            base["hung"] = {
+                "command": str(self._hung.get("command", ""))[:200],
+                "seconds": round(time.time() - self._hung["since"], 1),
+                "hint": f"Vivado is still running a command that timed out; {self._cancel_hint()}.",
+            }
+        base["gui"] = self.is_gui and alive
+        if self.is_gui and not alive:
+            base["window"] = None
+            base["gui_closed"] = True
+            base["note"] = self.gui_lost_message()
+        elif self.is_gui:
+            own = self._own_vivado_running()
+            if own:
+                base["note"] = (
+                    f"Connected to the user's Vivado GUI. The MCP's own background Vivado also "
+                    f"still runs (pid {own[0]}): start_session(gui=false) goes back to it."
+                )
+        elif not alive:
+            own = self._own_vivado_running()
+            if own:
+                base["note"] = (
+                    f"A Vivado from an earlier MCP process is running (pid {own[0]}, {own[1]}): "
+                    "start_session attaches to it, stop_session stops it."
+                )
+            if self.gui_mode is not False and self.gui_offered():
+                base["note"] = (
+                    "The user's Vivado GUI is open to the agent: start_session attaches to it."
+                )
         if self._logger:
             base["log"] = self._logger.summary()
         return base

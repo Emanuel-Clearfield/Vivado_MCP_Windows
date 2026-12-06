@@ -117,12 +117,36 @@ service or API key is used.
 ## Tools
 
 ### Session
-- `start_session(vivado_path?, show_window?, project?, host?, port?)`: attach to a running Vivado or launch one. `show_window=true` opens a window that shows Vivado's console output live (a read-only view of the console log; closing it does not stop Vivado, calling `start_session` again reopens it).
+- `start_session(vivado_path?, show_window?, project?, host?, port?, gui?)`: attach to a running Vivado or launch one (or the user's own Vivado GUI, see "Use your open Vivado GUI" below). `show_window=true` opens a window that shows Vivado's console output live (a read-only view of the console log; closing it does not stop Vivado, calling `start_session` again reopens it).
 - `run_tcl_command(command, wait=60)`: run Tcl as a **background job** and wait up to `wait` seconds. If it finishes, you get the full result; if not, you get `status: running` and a `job_id` while Vivado keeps going (starts/attaches a session if needed).
 - `job_status(job_id?, wait=0)`: collect a job's outcome (default: the most recent job). `wait=N` blocks up to N seconds. While running it returns `elapsed_s` and the console so far.
 - `console_tail(lines=100)`: last N lines of Vivado's transcript. Only reads the log file, so it works **while a long command is still running**.
 - `session_status()`: alive / attached / busy / running_job / pid / port / console log path.
-- `stop_session()`: stop Vivado. If a command is still running, the Vivado process tree is killed (the only way to cancel).
+- `stop_session()`: stop Vivado, also one an earlier MCP process left running (in your GUI it only disconnects). If a command is still running or timed out (hung), the Vivado process tree is killed by pid (the only way to cancel); `session_status` shows such a command as `hung`.
+
+### Use your open Vivado GUI
+You can hand your running Vivado GUI (with your project open) to the agent instead of the
+hidden background Vivado. In the GUI's **Tcl Console** run (path of your checkout):
+
+```tcl
+source -notrace {C:/path/to/Vivado_MCP_Windows/src/vivado_mcp/vivado_socket_server.tcl}
+```
+
+It prints `this Vivado GUI is open to the agent (port N)` and writes
+`~/.vivado_mcp/logs/gui_session.json` (a free port, a random token, the GUI's `vivado.log`).
+The agent's `start_session` attaches to it automatically (`start_session(gui=true)` only
+accepts the GUI and its error shows the exact `source` line). Then:
+
+- Everything the agent does happens in your GUI, and Vivado's messages are captured from
+  the GUI's log as usual.
+- The GUI is frozen while an agent command runs (Vivado has one Tcl thread). Clicks made
+  meanwhile are replayed afterwards and may fail (seen: an IP customization dialog); just
+  retry them. Commands of 2 s or more print `[agent] command took N s`.
+- If you close the GUI, the agent's next command fails with "the Vivado GUI is gone" instead of
+  silently continuing in the background Vivado; only an explicit `start_session()` moves it there.
+- `stop_session` only disconnects; your Vivado is never killed by the agent. To stop
+  serving the agent yourself, run `vss_shutdown` in the Tcl Console. Sourcing the file
+  again restarts the server (new port and token).
 
 ### Guides for the agent
 Four markdown guides ship in `src/vivado_mcp/guides/` and are exposed as MCP resources: `vivado://guide/overview`, `vivado://guide/workflow`, `vivado://guide/tcl-cheatsheet`, `vivado://guide/troubleshooting`. The `vivado_guide(topic?)` tool returns the same text for clients that do not surface resources. Edit the `.md` files to change what the agent is told.
@@ -158,19 +182,24 @@ Full walkthrough for the agent: `vivado_guide('zynq-soc')`.
 
 | Tool | What it does |
 |------|--------------|
-| `create_soc_project` | Project for a board (zedboard, zc702, zc706); installs board files if missing |
+| `create_soc_project` | Project for a board (zedboard, zc702, zc706; installs board files if missing) or a bare part (any FPGA) |
 | `open_soc_project` | Open an existing `.xpr` (board files set up first); returns the design overview |
+| `add_sources` | HDL design or testbench files (used in place) and the top module; HDL-only designs need no block design |
 | `create_zynq_system` | Block design + PS7 with board preset; choose PS peripherals (ENET0, UART1, TTC0 ...) and FCLK0 |
+| `configure_ps` | Change the PS7 later (peripherals, FCLK0, interrupts, raw PCW parameters) |
 | `add_ip_to_design` | Add an IP, wire it to the ARM (AXI automation), board interfaces (`leds_8bits` ...), external pins, extra IP repos |
 | `create_axi_ip` | Wrap your Verilog/SV/VHDL module as an AXI4-Lite IP: ports -> registers / external pins; packages, adds, returns a C header |
 | `connect_design` | Manual connections and external ports |
+| `modify_design` | Change parameters of existing cells (an ignored value is an error); delete cells (with their orphaned ports and dangling nets) or ports; all or nothing |
+| `pin_info` | Bank, bank type and the board files' IOSTANDARD / bank voltage of package pins, board pin names or a whole board interface (first call per part ~15 s, then cached) |
 | `add_constraints` | Add / replace `.xdc` files; lists the wrapper's top-level ports (exact names, `*_io` for tri-state) and which still lack a pin |
 | `get_design_info` | Cells, ports, pin-constraint status, address map, runs, XSAs; `cell=` lists an IP's parameters |
-| `build_hardware` / `hardware_build_status` | Validate, check every port has a pin, wrapper, start synth+impl+bitstream; poll (timing, run warnings); export the `.xsa` |
+| `build_hardware` / `hardware_build_status` | Block design or HDL top: validate, check every port has a pin, wrapper, start synth+impl+bitstream; poll (timing, run warnings); export the `.xsa` |
+| `get_build_report` | Utilization / timing / power / DRC summary from the run report files (instant, no `open_run`) |
 | `create_arm_platform` | Vitis platform/BSP from the `.xsa` (standalone or FreeRTOS, libs such as `lwip220`) |
 | `create_arm_app` / `build_arm_app` | App from a template (hello_world, lwip_echo_server ...) with your C files; compile errors as `file:line` |
 | `run_on_arm` | JTAG: reset, bitstream, ps7_init, download and run the ELF (XSDB) |
-| `arm_memory` / `arm_state` | Read/write registers over JTAG; run state, PC, backtrace |
+| `arm_memory` / `arm_state` | Read/write registers or C variables by name (`symbol`) over JTAG; run state, PC and backtrace with function names and file:line |
 | `uart_monitor` | Serial console: list / open / read / write / close |
 
 - Vivado tools are jobs of the session; Vitis and XSDB run as separate processes (their whole
@@ -200,10 +229,8 @@ Full walkthrough for the agent: `vivado_guide('zynq-soc')`.
   UART, the `arm` extra: `uv sync --extra arm` (pyserial).
 
 ### Simulation and artifact inspection
-- `close_simulation`: clear active simulation snapshots before a rerun.
-- `run_simulation`: configure `sim_1`, launch behavioral or post-synthesis simulation (Vivado 2025.2 syntax), wait for completion, parse common PASS/FAIL markers.
+- `run_simulation`: configure `sim_1`, close a simulation that is still open, launch behavioral or post-synthesis simulation (Vivado 2025.2 syntax), simulate `run_time` (default 1 ms; a `$finish` stops earlier; `all` waits for `$finish`), then report PASS/FAIL words and ERROR lines of the newest simulation only (not the build logs) plus the last simulator output lines. `rerun=false` only parses the logs of the last run. Testbenches go in with `add_sources(kind="sim", top=...)`.
 - `list_project_artifacts`, `read_project_artifact`: browse and read bounded files under a project's `.runs` / `.sim` directories (paths cannot escape the project).
-- `summarize_simulation_logs`: parse PASS/FAIL markers from existing logs.
 
 ### Document search (optional, see "Optional: document search" above)
 Read-only search of the `rag/` knowledge base. The tools return matching text with source file and page; they do not generate an answer, the agent does that.
@@ -214,7 +241,7 @@ Read-only search of the `rag/` knowledge base. The tools return matching text wi
 New documents ingested with `vivado-docs` are visible on the next call without restarting the server.
 
 ### Per-project command logging
-- `set_active_project`, `get_project_command_history`, `list_logged_projects`.
+- `project_history(project?)`: logged commands of a project; without a project, the list of projects. The project is set automatically by `create_soc_project` / `open_soc_project` (and detected from `open_project` / `create_project` in raw Tcl).
 
 ## Files and logs
 

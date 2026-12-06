@@ -264,6 +264,30 @@ def parse_program_result(text: str) -> dict[str, object]:
         out["run_needs_refresh"] = _bool(str(out["run_needs_refresh"]))
     if out.get("probes") == "":
         out["probes"] = None
+    out.update(bitstream_timing(str(out.get("bitstream") or "")))
+    return out
+
+
+def bitstream_timing(bitstream: str) -> dict[str, object]:
+    """WNS from the timing report next to a run's bitstream; a warning when timing failed."""
+    if not bitstream:
+        return {}
+    from vivado_mcp import reports  # noqa: PLC0415
+
+    rpt = reports.find_report([str(Path(bitstream).parent)], "timing")
+    if rpt is None:
+        return {}
+    try:
+        t = reports.timing(rpt.read_text(encoding="utf-8", errors="replace"))
+        wns = float(t["wns_ns"])
+    except (OSError, KeyError, ValueError):
+        return {}
+    out: dict[str, object] = {"wns": wns}
+    if wns < 0:
+        out["warning"] = (
+            f"This bitstream FAILED timing (WNS {wns} ns): the design may misbehave on the board."
+            " Lower the clock or fix the critical path, then rebuild."
+        )
     return out
 
 

@@ -55,3 +55,38 @@ def test_run_simulation_uses_sim_1_and_2025_syntax(tmp_path: Path):
     assert "get_filesets sim_1" in session.commands
     assert "launch_simulation -mode behavioral" in session.commands
     assert all("-run_type" not in command for command in session.commands)
+    assert "run 1 ms" in session.commands and "run all" not in session.commands
+
+
+def test_sim_result_ignores_build_logs(tmp_path: Path):
+    # A built project: run logs full of "Errors"/"Failing" words (Vivado 2025.2 wording).
+    runs = tmp_path / "p.runs" / "impl_1"
+    runs.mkdir(parents=True)
+    (runs / "runme.log").write_text(
+        "17 Infos, 0 Warnings, 0 Critical Warnings and 0 Errors encountered.\n"
+        "TNS Failing Endpoints 0\n", encoding="utf-8")  # fmt: skip
+    xsim = tmp_path / "p.sim" / "sim_1" / "behav" / "xsim"
+    xsim.mkdir(parents=True)
+    (xsim / "elaborate.log").write_text("WARNING: [XSIM 43-3373] x\n", encoding="utf-8")
+    (xsim / "simulate.log").write_text(
+        "Time resolution is 1 ps\nearly message at 500000\nTEST PASS: vmcp marker\n"
+        '$finish called at time : 2100 ns : File "C:/w/tb.v" Line 9\n',
+        encoding="utf-8",
+    )
+    r = parse_simulation_result(tmp_path)
+    assert r["status"] == "passed" and r["fail_markers"] == 0 and r["errors"] == []
+    assert "TEST PASS: vmcp marker" in r["output"] and len(r["warnings"]) == 1
+    (xsim / "xvlog.log").write_text(
+        "ERROR: [VRFC 10-4982] syntax error near 'endmodule'\n", encoding="utf-8")  # fmt: skip
+    assert parse_simulation_result(tmp_path)["status"] == "failed"
+
+
+def test_run_simulation_run_time(tmp_path: Path):
+    (tmp_path / "design.xpr").write_text("", encoding="utf-8")
+    session = FakeSession()
+    run_simulation(session, project_path=str(tmp_path), top="tb", run_time="250us")
+    assert "run 250 us" in session.commands
+    run_simulation(session, project_path=str(tmp_path), top="tb", run_time="all")
+    assert "run all" in session.commands
+    with pytest.raises(ValueError):
+        run_simulation(session, project_path=str(tmp_path), top="tb", run_time="5; exit")

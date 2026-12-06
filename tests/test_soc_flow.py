@@ -2,6 +2,7 @@
 
 import os
 import threading
+import time
 from collections import deque
 from pathlib import Path
 
@@ -241,7 +242,35 @@ def _monitor(max_lines=5, live=None):
     m._lock = threading.Lock()
     m.started = 0.0
     m.live = live
+    m._ser_lock = threading.Lock()
+    m._ser = _FakeSerial()
+    m.last_rx = time.time()
+    m.reopens = 0
+    m._last_reopen = 0.0
+    m.read_errors = 0
+    m.last_error = None
+    m._open_port = _FakeSerial
     return m
+
+
+class _FakeSerial:
+    def close(self):
+        pass
+
+    def write(self, data):
+        return len(data)
+
+
+def test_uart_stalled_port_is_reopened_on_read():
+    m = _monitor(max_lines=50)
+    _feed(m, "hello")
+    assert m.read(10)["lines"] == ["hello"] and m.reopens == 0  # bytes arrive: no reopen
+    m.last_rx -= 60  # a minute without any byte (the stall seen on the ZedBoard USB-UART)
+    out = m.read(10)
+    assert m.reopens == 1 and "reopened" in out["note"]
+    assert "note" not in m.read(10)  # not again right away
+    _feed(m, "after reopen")
+    assert m.read(10)["lines"] == ["after reopen"]
 
 
 def _feed(m, *lines):
@@ -337,7 +366,7 @@ def test_pin_check_in_constraints_and_build():
     assert "::vmcp::pin_check" in soc.build_add_constraints(["C:/w/a.xdc"])
     assert "(interface: board automation" not in soc.build_add_constraints(["C:/w/a.xdc"])
     on = soc.build_launch_build()
-    assert on.index("::vmcp::pin_check]") < on.index("launch_runs")
+    assert on.index("::vmcp::pin_check]") < on.rindex("launch_runs")  # the block-design launch
     assert "Not started: top-level ports" in on
     assert "Not started" not in soc.build_launch_build(check_pins=False)
 

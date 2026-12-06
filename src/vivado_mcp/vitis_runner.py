@@ -37,8 +37,12 @@ def xparams(platform_dir: Path, domain: str):
     )
     if not hits:
         return None, []
-    pl, ps = [], []
+    pl, ps, irq = [], [], []
     for line in hits[0].read_text(errors="replace").splitlines():
+        # Fabric interrupt IDs for XScuGic_Connect (e.g. XPAR_FABRIC_BTNS_INTR 29).
+        mi = re.match(r"#define\s+(XPAR_FABRIC_\w+_INTR)\s+(\d+)\s*$", line)
+        if mi and f"{mi.group(1)} {mi.group(2)}" not in irq:
+            irq.append(f"{mi.group(1)} {mi.group(2)}")
         m = re.match(r"#define\s+(XPAR_(\w+)_BASEADDR)\s+(0x[0-9a-fA-F]+)\s*$", line)
         if not m:
             continue
@@ -48,7 +52,10 @@ def xparams(platform_dir: Path, domain: str):
                 pl.append(entry)
         elif re.fullmatch(r"X[A-Z]+_\d+", m.group(2)) and entry not in ps:  # driver instances
             ps.append(entry)
-    return str(hits[0]), {"pl_peripherals": pl, "ps_peripherals": ps}
+    out = {"pl_peripherals": pl, "ps_peripherals": ps}
+    if irq:
+        out["pl_interrupts"] = irq
+    return str(hits[0]), out
 
 
 def main():

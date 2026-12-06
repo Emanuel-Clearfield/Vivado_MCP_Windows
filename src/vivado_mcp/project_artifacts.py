@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import re
 from pathlib import Path
 
 _DEFAULT_DIRECTORIES = (".runs", ".sim", ".Xil")
@@ -94,35 +95,65 @@ def read_artifact(
 
 
 def parse_simulation_result(root_path: str | Path) -> dict[str, object]:
-    """Summarize common PASS/FAIL markers from Vivado simulation logs."""
-    files = list_artifacts(root_path, pattern="*.log", limit=500)
-    pass_count = 0
-    fail_count = 0
+    """Summarize the newest simulation run of a project.
+
+    Only the logs of the newest simulation folder (``<proj>.sim/<fileset>/<mode>/xsim``) are
+    read, never synthesis/implementation logs. PASS/FAIL markers come from the simulator
+    output (``simulate.log``, which holds the testbench's $display lines); errors are lines
+    that START with ERROR/Error/FATAL/Fatal (compile, elaborate or runtime), so summary lines
+    like "0 Errors encountered" do not count.
+    """
+    root = project_root(root_path)
+    logs = [root / str(e["path"]) for e in list_artifacts(root, pattern="*.log", limit=2000)]
+    sim_logs = [p for p in logs if any(".sim" in part for part in p.relative_to(root).parts)]
+    if not sim_logs:
+        return {"status": "unknown", "pass_markers": 0, "fail_markers": 0, "errors": [],
+                "warnings": [], "output": [], "log_path": None,
+                "note": "No simulation logs found (run_simulation has not run yet)."}  # fmt: skip
+    newest = max(sim_logs, key=lambda p: p.stat().st_mtime)
+    sim_dir = newest.parent
+    in_dir = [p for p in sim_logs if p.parent == sim_dir]
+    simulate = sim_dir / "simulate.log"
+    marker_logs = [simulate] if simulate in in_dir else in_dir
+
+    pass_count = fail_count = 0
     errors: list[str] = []
     warnings: list[str] = []
-    latest_log: str | None = None
-    latest_mtime = 0.0
-
-    root = project_root(root_path)
-    for entry in files:
-        candidate = root / str(entry["path"])
-        mtime = candidate.stat().st_mtime
-        if mtime >= latest_mtime:
-            latest_mtime = mtime
-            latest_log = str(entry["path"])
-        text = candidate.read_text(encoding="utf-8", errors="replace")
-        upper = text.upper()
-        pass_count += upper.count("PASS")
-        fail_count += upper.count("FAIL")
-        errors.extend(line.strip() for line in text.splitlines() if "ERROR" in line.upper())
-        warnings.extend(line.strip() for line in text.splitlines() if "WARNING" in line.upper())
+    output: list[str] = []
+    for log in sorted(in_dir, key=lambda p: p.stat().st_mtime):
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in lines:
+            s = line.strip()
+            if _ERROR_LINE.match(s):
+                errors.append(s)
+            elif s.startswith("WARNING:"):
+                warnings.append(s)
+        if log in marker_logs:
+            for line in lines:
+                if line.startswith(("INFO:", "WARNING:", "#", "source ", "Time resolution")):
+                    continue
+                pass_count += len(_PASS_WORD.findall(line))
+                fail_count += len(_FAIL_WORD.findall(line))
+            output.extend(lines)
 
     status = "failed" if fail_count or errors else "passed" if pass_count else "unknown"
-    return {
+    result: dict[str, object] = {
         "status": status,
         "pass_markers": pass_count,
         "fail_markers": fail_count,
         "errors": errors[-20:],
         "warnings": warnings[-20:],
-        "log_path": latest_log,
+        "output": [line for line in output if line.strip()][-30:],
+        "log_path": str((simulate if simulate in in_dir else newest).relative_to(root)),
     }
+    if status == "unknown":
+        result["note"] = (
+            "No PASS/FAIL marker in the simulator output: print e.g. \"TEST PASS\" / "
+            "\"TEST FAIL\" with $display in the testbench, or read 'output'."
+        )
+    return result
+
+
+_ERROR_LINE = re.compile(r"^(ERROR|Error|FATAL|Fatal)\b\s*:")
+_PASS_WORD = re.compile(r"\bPASS(?:ED|ES)?\b", re.IGNORECASE)
+_FAIL_WORD = re.compile(r"\bFAIL(?:ED|S|URE|URES)?\b", re.IGNORECASE)

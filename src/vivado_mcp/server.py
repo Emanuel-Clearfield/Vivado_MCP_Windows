@@ -49,10 +49,20 @@ def get_session(
     vivado_path: str | None = None,
     show_window: bool | None = None,
     project: str | None = None,
+    gui: bool | None = None,
 ) -> VivadoNativeTCPSession:
     """Return the process-wide session, creating it on first use."""
     global _session
     window = _DEFAULT_SHOW_WINDOW if show_window is None else show_window
+    if _session is not None and gui is not None and gui != _session.gui_mode:
+        # Switch between the user's GUI and the MCP's own Vivado. Neither is stopped:
+        # the other one stays reachable (start_session with the other gui value).
+        if _session.running_job():
+            raise VivadoNativeTCPError(
+                f"Job {_session.running_job()} is still running; wait for it (job_status) "
+                "before switching between the GUI and the MCP's own Vivado."
+            )
+        _session = None
     if _session is not None and (
         (host and host != _session.host) or (port and port != _session.port)
     ):
@@ -69,6 +79,7 @@ def get_session(
             port=port,
             show_window=window,
             project=project,
+            gui=gui,
         )
     else:
         if vivado_path:
@@ -82,7 +93,7 @@ def get_session(
 
 def _ensure_started(session: VivadoNativeTCPSession) -> None:
     if not session.is_alive():
-        session.start()
+        session.start(implicit=True)  # never silently leave a closed user GUI
 
 
 @mcp.tool()
@@ -92,8 +103,18 @@ async def start_session(
     project: str | None = None,
     host: str | None = None,
     port: int | None = None,
+    gui: bool | None = None,
 ) -> dict[str, object]:
-    """Start Vivado (or attach to one a previous MCP process left running).
+    """Start Vivado (or attach to one a previous MCP process left running), or connect to
+    the user's own Vivado GUI.
+
+    The user's GUI: when the user has opened their Vivado GUI to the agent (by sourcing the
+    server script in its Tcl Console), this attaches to it by default (`gui: true` in the
+    result) and you work on whatever project the user has open. gui=true: only the GUI,
+    never launch (the error says which line the user must run in the GUI). gui=false: the
+    MCP's own background Vivado, even if a GUI is offered. In the GUI every command freezes
+    the user's window while it runs: prefer the design tools (they start long runs in the
+    background) and never stop_session it to cancel (it only disconnects, never kills).
 
     Vivado hosts its own Tcl socket server, so the session survives MCP restarts:
     calling this again re-attaches instead of launching a second Vivado.
@@ -108,13 +129,19 @@ async def start_session(
             vivado_path=vivado_path,
             show_window=show_window,
             project=project,
+            gui=gui,
         )
         if session.is_alive():
             await asyncio.to_thread(session._open_window)  # reopen a closed viewer window
             return {"status": "already_running", **session.status()}
         await asyncio.to_thread(session.start)
         info = session.status()
-        return {"status": "attached" if info["attached"] else "started", **info}
+        status = "started"
+        if info.get("gui"):
+            status = "attached_gui"
+        elif info["attached"]:
+            status = "attached"
+        return {"status": status, **info}
     except VivadoNativeTCPError as exc:
         return {"status": "error", "error": str(exc)}
 
@@ -227,8 +254,9 @@ async def program_device(
     """Program the FPGA on the connected board (e.g. ZedBoard) with a bitstream over JTAG.
 
     bitstream  absolute path to a .bit file. Empty: the newest .bit of run `run` (default
-               impl_1) of the open project. Generate it first with
-               `launch_runs impl_1 -to_step write_bitstream` + wait_on_run.
+               impl_1) of the open project. Build it first with build_hardware +
+               hardware_build_status (check its wns: a negative WNS means the design
+               may misbehave on the board).
     device     FPGA name on the chain, only needed when there is more than one
                (the Zynq ARM debug port arm_dap_* is skipped automatically).
     probes     optional .ltx debug-probes file (ILA/VIO).
@@ -237,7 +265,8 @@ async def program_device(
     Overwrites the FPGA's current configuration (volatile: lost at power-off; it does not
     touch flash or the SD card). Result: device, part, bitstream, done (DONE pin high = the
     design is running), and for project builds run_status / run_needs_refresh (true means the
-    bitstream is older than the sources). Read `console` if status is "error".
+    bitstream is older than the sources) and wns (from the run's timing report; a `warning`
+    when the bitstream failed timing). Read `console` if status is "error".
     If it returns status "running", collect it with job_status(job_id, wait=60).
     """
     try:
@@ -301,27 +330,24 @@ async def session_status() -> dict[str, object]:
 
 @mcp.tool()
 async def stop_session() -> dict[str, object]:
-    """Stop Vivado. If a command is still running the Vivado process is killed."""
-    if _session is None:
-        return {"status": "not_running"}
-    await asyncio.to_thread(_session.stop)
-    return {"status": "stopped"}
+    """Stop Vivado (also one left running by an earlier MCP process).
 
-
-@mcp.tool()
-async def close_simulation(force: bool = True) -> dict[str, object]:
-    """Close active Vivado simulation snapshots before a new launch."""
-    commands = ["catch {close_sim -quiet -force}"]
-    if force:
-        commands.append("catch {close_sim -quiet}")
+    An idle Vivado exits normally (`how: exit`). A busy or hung one (e.g. a simulation that
+    never ends, a command that timed out) is killed with its child processes
+    (`how: killed`); the project stays on disk, reopen it with open_soc_project.
+    Connected to the user's Vivado GUI: only disconnects (`status: detached`), the GUI and
+    its project stay open; never kills it (status "error" while a command still runs).
+    status "error" means Vivado could not be stopped (see error).
+    """
     try:
-        session = get_session()
-        await asyncio.to_thread(_ensure_started, session)
-        for command in commands:
-            await asyncio.to_thread(session.run, command)
-        return {"status": "closed"}
-    except VivadoNativeTCPError as exc:
+        result = await asyncio.to_thread(get_session().stop)
+    except (OSError, VivadoNativeTCPError) as exc:
         return {"status": "error", "error": str(exc)}
+    if not result.get("stopped"):
+        return {"status": "error", **result}
+    how = result["how"]
+    status = {"not_running": "not_running", "detached": "detached"}.get(how, "stopped")
+    return {"status": status, **result}
 
 
 @mcp.tool()
@@ -332,8 +358,34 @@ async def run_simulation(
     top: str | None = None,
     timeout: float = 300.0,
     force: bool = True,
+    rerun: bool = True,
+    run_time: str = "1 ms",
 ) -> dict[str, object]:
-    """Run a Vivado simulation and return parsed PASS/FAIL results."""
+    """Run a Vivado simulation and return parsed PASS/FAIL results.
+
+    project_path  the project folder (or .xpr); default: the open project.
+    top           the testbench module (default: the sim_1 top, see add_sources(kind="sim")).
+    run_time      how long to simulate after launch (launch itself already runs 1000 ns),
+                  e.g. "1 ms" (default), "200 us". A testbench that calls $finish stops
+                  earlier. "all" runs until $finish: a testbench without $finish
+                  (free-running clock) then never ends and Vivado stays busy until it is
+                  killed with stop_session.
+
+    Result: status passed | failed | unknown, from the newest simulation only: PASS/FAIL
+    words in the testbench's $display output and ERROR lines of compile/elaborate/run.
+    "output" has the last 30 lines the simulator printed. Print "TEST PASS" / "TEST FAIL"
+    in the testbench so the status is not unknown.
+    force         close a simulation that is still open first (default true).
+    rerun         false: do not simulate, only parse the logs of the last run (project_path
+                  required).
+    """
+    if not rerun:
+        if not project_path:
+            return {"status": "error", "error": "rerun=false needs project_path."}
+        try:
+            return {"status": "ok", **parse_simulation_result(project_path)}
+        except (OSError, ValueError) as exc:
+            return {"status": "error", "error": str(exc)}
     try:
         session = get_session()
         await asyncio.to_thread(_ensure_started, session)
@@ -346,6 +398,7 @@ async def run_simulation(
                 top=top,
                 timeout=timeout,
                 force=force,
+                run_time=run_time,
             )
         )
     except (OSError, RuntimeError, ValueError, VivadoNativeTCPError) as exc:
@@ -383,42 +436,17 @@ async def read_project_artifact(
 
 
 @mcp.tool()
-async def summarize_simulation_logs(project_path: str) -> dict[str, object]:
-    """Parse common PASS/FAIL markers from Vivado simulation logs."""
-    try:
-        return {"status": "ok", **parse_simulation_result(project_path)}
-    except (OSError, ValueError) as exc:
-        return {"status": "error", "error": str(exc)}
+async def project_history(project: str = "", limit: int = 50) -> dict[str, object]:
+    """Commands sent to Vivado for a project, newest last (logged by this server).
 
-
-@mcp.tool()
-async def set_active_project(project: str) -> dict[str, object]:
-    """Set the project used for command logging."""
-    if not project or not project.strip():
-        return {"error": "Project name cannot be empty."}
-    name = project.strip()
-    if _session is not None:
-        _session.set_project(name)
-    return {"status": "active_project_set", "project": name}
-
-
-@mcp.tool()
-async def get_project_command_history(
-    project: str,
-    limit: int = 50,
-) -> dict[str, object]:
-    """Return recent logged commands for a project."""
-    if not project or not project.strip():
-        return {"error": "Project name cannot be empty."}
-    name = project.strip()
+    project  project name (e.g. "zed_soc"); empty: list the projects that have a history.
+    The project is picked up automatically from create_soc_project / open_soc_project.
+    """
+    name = (project or "").strip()
+    if not name:
+        return {"status": "ok", "projects": SessionLogger.list_projects()}
     entries = SessionLogger.read_project_history(name, limit=limit)
-    return {"project": name, "total_returned": len(entries), "history": entries}
-
-
-@mcp.tool()
-async def list_logged_projects() -> dict[str, object]:
-    """List projects with recorded command history."""
-    return {"projects": SessionLogger.list_projects()}
+    return {"status": "ok", "project": name, "total_returned": len(entries), "history": entries}
 
 
 @mcp.tool()

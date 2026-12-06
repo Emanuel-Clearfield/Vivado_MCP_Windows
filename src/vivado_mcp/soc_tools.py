@@ -22,7 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from vivado_mcp import arm_flow, axi_ip, hardware, soc
+from vivado_mcp import arm_flow, axi_ip, hardware, reports, soc
 from vivado_mcp.arm_flow import ArmFlowError, ProcessJobs, UartMonitor
 from vivado_mcp.vivado_native_tcp_session import VivadoNativeTCPError
 
@@ -104,7 +104,11 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
         overwrite: bool = False,
         wait: float = 120.0,
     ) -> dict[str, object]:
-        """Create a Vivado project for a Zynq board (closes the currently open project).
+        """Create a Vivado project for a board or a bare FPGA part (closes the open project).
+
+        Any project starts here: a Zynq SoC (then create_zynq_system) or plain HDL on any
+        part (then add_sources, add_constraints, build_hardware), e.g. board="" and
+        part="xc7a35tcpg236-1" for an Artix-7.
 
         project_dir  absolute parent folder; the project goes to <project_dir>/<name>.
                      Keep it SHORT (e.g. C:/work): Windows' 260-character path limit breaks IP
@@ -112,12 +116,12 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
         name         project name (letters, digits, _).
         board        zedboard (default), zc702, zc706, or a board_part pattern. Installs the
                      board files from the Xilinx board store if they are missing.
-        part         only for a bare part without a board (e.g. xc7z020clg484-1).
+        part         a bare part without board files (pass board=""), e.g. xc7z020clg484-1.
         overwrite    delete and recreate an existing project of that name.
 
         Returns project (.xpr), part, board_part and board_interfaces (names usable in
         add_ip_to_design board_interfaces, e.g. leds_8bits, sws_8bits, btns_5bits).
-        Next: create_zynq_system.
+        Next: create_zynq_system (ARM + IP), or add_sources for an HDL-only design.
         """
         res = await vivado(
             soc.build_create_project(project_dir, name, board, part, language, overwrite), wait
@@ -160,7 +164,7 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
 
         ps_peripherals  the PS (MIO) peripherals to KEEP enabled; all others are turned off.
                         Names: ENET0 ENET1 UART0 UART1 USB0 USB1 SD0 SD1 QSPI I2C0 I2C1 SPI0
-                        SPI1 CAN0 CAN1 TTC0 TTC1 WDT GPIO. Omit to keep the board preset.
+                        SPI1 CAN0 CAN1 TTC0 TTC1 WDT. Omit to keep the board preset.
                         Lab example: ["ENET0", "UART1"] (Ethernet + the ZedBoard USB-UART).
                         Keep UART1 on a ZedBoard or printf output goes nowhere.
         fclk0_mhz       PL clock FCLK_CLK0 (default 100 MHz) that clocks the AXI peripherals.
@@ -175,6 +179,57 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
             ),
             wait,
         )
+
+    @guard
+    async def configure_ps(
+        ps_peripherals: list[str] | None = None,
+        fclk0_mhz: float | None = None,
+        fabric_interrupts: bool | None = None,
+        ps_config: dict[str, object] | None = None,
+        design: str = "",
+        wait: float = 120.0,
+    ) -> dict[str, object]:
+        """Change the Zynq PS (ARM side) of an existing block design. Only what you pass changes.
+
+        ps_peripherals     the full list of PS peripherals to keep enabled (others are turned
+                           off), e.g. ["ENET0", "UART1", "TTC0"] to add the TTC0 timer lwIP needs.
+        fclk0_mhz          PL clock FCLK_CLK0.
+        fabric_interrupts  true/false: IRQ_F2P (PL -> ARM interrupts).
+        ps_config          raw PS7 parameters, e.g. {"PCW_USE_S_AXI_HP0": 1}; names from
+                           get_design_info(cell="processing_system7_0", config_filter="*HP0*").
+
+        Then rebuild: build_hardware, create_arm_platform(overwrite=true), build_arm_app.
+        """
+        return await vivado(
+            soc.build_configure_ps(ps_peripherals, fclk0_mhz, fabric_interrupts, ps_config, design),
+            wait,
+        )
+
+    @guard
+    async def modify_design(
+        set_config: dict[str, dict[str, object]] | None = None,
+        remove: list[str] | None = None,
+        design: str = "",
+        wait: float = 120.0,
+    ) -> dict[str, object]:
+        """Change or delete what is already in the block design.
+
+        set_config  {cell: {parameter: value}} for existing cells, e.g.
+                    {"oled_ctrl": {"C_GPIO_WIDTH": 6}}. Names as in get_design_info(cell=...)'s
+                    ip_config (no CONFIG. prefix). Returns the values read back (changed).
+                    A value Vivado does not take (disabled parameter, e.g. fixed by a board
+                    interface) is an error; the message says how to unlock it (e.g. add
+                    "GPIO_BOARD_INTERFACE": "Custom" to the same config).
+        remove      cells or external ports to delete, e.g. ["axi_gpio_1", "leds_0"]. A
+                    removed cell takes the external ports that were connected only to it;
+                    nets left dangling are deleted (the pin can then be made external again
+                    with connect_design) and unused AXI interconnect ports at the end are
+                    dropped.
+        All or nothing: on any error the block design is restored to its state before the
+        call (the error ends with "Block design unchanged"). The Zynq PS is changed with
+        configure_ps, never here. Returns the new address map.
+        """
+        return await vivado(soc.build_modify_design(set_config, remove, design), wait)
 
     @guard
     async def add_ip_to_design(
@@ -207,7 +262,10 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
         ip_repo         folder with custom/third-party IP (e.g. the lab's ZedboardOLED repo);
                         added to the project's IP catalog first.
 
-        Returns cell, vlnv, pins (interface/ports), externals and address_map.
+        All or nothing: a config name the IP does not have, a value Vivado does not take, or
+        a failing connection is an error, and the block design is restored to its state
+        before the call (no half-added cell). Returns cell, vlnv, pins (interface/ports),
+        externals and address_map.
         """
         return await vivado(
             soc.build_add_ip(
@@ -272,8 +330,8 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
                        "clk" / "resetn" / "reset"   AXI clock, active-low / active-high reset
                                                     (ports named clk, rst_n, reset ... are mapped
                                                     automatically)
-                       "reg0", "reg1[3:0]" ...      a 32-bit register (inputs: ARM reads it;
-                                                    outputs: ARM writes it)
+                       "reg0", "reg1[3:0]" ...      a 32-bit register (a module INPUT is written
+                                                    by the ARM, a module OUTPUT is read by it)
                        "reg2_wr" / "reg2_rd"        1-cycle pulse when the ARM writes/reads reg2
                        "external"                   a top-level pin (needs an XDC LOC)
                        "const:0" / "open"           tie off / leave unconnected
@@ -360,6 +418,24 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
         return out
 
     @guard
+    async def add_sources(
+        files: list[str] | None = None, kind: str = "design", top: str = "", wait: float = 60.0
+    ) -> dict[str, object]:
+        """Add Verilog/SystemVerilog/VHDL files to the project and/or set the top module.
+
+        files  absolute paths. They are used IN PLACE (not copied): edit the file and build
+               again. Adding a file twice is harmless.
+        kind   design (synthesised) or sim (testbenches, used by run_simulation).
+        top    the top module of that file set, e.g. "counter" for design, "tb_counter" for sim.
+
+        For an HDL-only design (no ARM): create_soc_project -> add_sources(files, top=...)
+        -> add_constraints -> build_hardware -> hardware_build_status -> program_device.
+        Constraints (.xdc) go through add_constraints. Your HDL as an AXI peripheral of the
+        ARM: create_axi_ip instead.
+        """
+        return await vivado(soc.build_add_sources(files or [], kind, top), wait)
+
+    @guard
     async def add_constraints(
         files: list[str], replace_existing: bool = False, wait: float = 60.0
     ) -> dict[str, object]:
@@ -369,8 +445,10 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
         replace_existing  remove the project's current .xdc files first (lab Part B: replace
                           part1.xdc with part2.xdc).
 
-        Returns the constraint files and top_level_ports: the ports of the HDL wrapper with the
-        exact names the .xdc must use (case-sensitive) and whether they are covered ("ok",
+        Returns the constraint files and top_level_ports: the top-level ports (block-design
+        wrapper, or the HDL top module of an HDL-only project, which is elaborated for this,
+        ~10-30 s) with the exact names the .xdc must use (case-sensitive) and whether they are
+        covered ("ok",
         "no PACKAGE_PIN", "board interface" = pins come from the board files). An interface
         with tri-state pins (SPI, IIC, GPIO with inputs+outputs) becomes <port>_io ports, and
         EVERY such port needs a pin, also the unused ones (e.g. SPI io1/ss: put them on a free
@@ -396,7 +474,11 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
 
     @guard
     async def build_hardware(
-        design: str = "", jobs: int = 4, check_pins: bool = True, wait: float = 120.0
+        design: str = "",
+        jobs: int = 4,
+        check_pins: bool = True,
+        top: str = "",
+        wait: float = 120.0,
     ) -> dict[str, object]:
         """Validate the block design, create the HDL wrapper and START synthesis +
         implementation + bitstream (runs in the background, ~5-15 min for a small design).
@@ -407,8 +489,13 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
         Also refuses to start while a top-level port has no PACKAGE_PIN/IOSTANDARD in the
         .xdc files (the build would fail after minutes in placement); check_pins=false skips
         that check.
+
+        HDL-only project (no block design): builds the top set by add_sources (or top=...);
+        there is no .xsa then, load the bitstream with program_device. A project WITH a block
+        design whose top is your own HDL module: pass top=<module>.
+        Afterwards: get_build_report() for utilization, timing and power.
         """
-        return await vivado(soc.build_launch_build(design, jobs, check_pins), wait)
+        return await vivado(soc.build_launch_build(design, jobs, check_pins, top), wait)
 
     @guard
     async def hardware_build_status(
@@ -443,6 +530,25 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
                 res["next"] = "Build still running. Call hardware_build_status(wait=240) again."
                 return res
             await asyncio.sleep(min(20.0, left))
+
+    @guard
+    async def get_build_report(kind: str = "summary", wait: float = 60.0) -> dict[str, object]:
+        """Results of the last build, read from the report files the runs wrote (instant).
+
+        kind  summary (default: key numbers of all below), utilization (LUTs, registers,
+              BRAM, DSP, IOB, clocks), timing (WNS/TNS/WHS, verdict, clocks), power (total,
+              dynamic, static, junction temperature) or drc (rule violations).
+        Returns report_files too; read_project_artifact shows a whole report if needed.
+        """
+        res = await vivado(soc.build_run_dirs(), wait)
+        if res.get("status") != "ok":
+            return res
+        dirs = list(res.get("run_dirs") or [])
+        try:
+            out = await asyncio.to_thread(reports.build_report, dirs, kind)
+        except reports.ReportError as exc:
+            return {"status": "error", "error": str(exc), "runs": res.get("runs")}
+        return {"status": "ok", "runs": res.get("runs"), **out}
 
     # ------------------------------------------------------------------ ARM: Vitis
 
@@ -532,14 +638,14 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
     # ------------------------------------------------------------------ ARM: XSDB (JTAG)
 
     async def start_xsdb(
-        kind: str, script: str, wait: float, cleanup: list[Path]
+        kind: str, script: str, wait: float, cleanup: list[Path], post=None
     ) -> dict[str, object]:
         xsdb = arm_flow.find_tool("xsdb", vivado_path())
         fd, path = tempfile.mkstemp(prefix="vmcp_xsdb_", suffix=".tcl")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(script)
         cmd = (["cmd", "/d", "/c", "call", xsdb] if os.name == "nt" else [xsdb]) + [path]
-        job = ARM_JOBS.start(kind, "xsdb", cmd, cleanup=[Path(path), *cleanup])
+        job = ARM_JOBS.start(kind, "xsdb", cmd, cleanup=[Path(path), *cleanup], post=post)
         return await asyncio.to_thread(ARM_JOBS.wait, job, clamp_wait(wait))
 
     async def hw_server(url: str) -> str:
@@ -575,6 +681,7 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
         and the ARM's memory (volatile, nothing is flashed).
         """
         elf_p = arm_flow.abs_file(elf, "elf", (".elf",))
+        _LAST_ELF["path"] = elf_p  # arm_state / arm_memory name symbols from it
         bit = init = None
         cleanup: list[Path] = []
         if xsa:
@@ -590,7 +697,12 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
         if uart_port:
             uart = await uart_monitor("open", uart_port, uart_baud)
             mon = _UARTS.get(uart_port.upper() if os.name == "nt" else uart_port)
-            if mon is not None:  # a restarted program's banner must not vanish as a "repeat"
+            if mon is not None:
+                # A fresh handle before the board is reset: a COM handle can stall without
+                # an error, and the new program's banner must be captured.
+                if not uart.get("opened"):
+                    await asyncio.to_thread(mon.reopen, "run_on_arm")
+                # A restarted program's banner must not vanish as a "repeat".
                 mon.mark(f"run_on_arm: starting {elf_p.name}")
         script = arm_flow.build_run_script(
             elf_p, bit if program_fpga else None, init, hw_server_url, int(cpu), reset, run
@@ -605,48 +717,116 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
 
     @guard
     async def arm_memory(
-        address: str,
-        count: int = 1,
+        address: str = "",
+        count: int = 0,
         write: list[str] | None = None,
+        symbol: str = "",
+        elf: str = "",
         cpu: int = 0,
         hw_server_url: str = hardware.DEFAULT_HW_SERVER,
         wait: float = 60.0,
     ) -> dict[str, object]:
         """Read (and optionally first write) 32-bit words over JTAG while the program runs.
 
-        Use it to test a custom IP register without writing C: e.g. address
-        "0x40000000" (XPAR_<IP>_BASEADDR) + 4*register. write: words like ["0x1", "255"].
-        count: words to read (max 256). Reading an address with no peripheral can hang the bus.
+        address  e.g. "0x40000000" (XPAR_<IP>_BASEADDR) + 4*register: test a custom IP
+                 register without writing C.
+        symbol   OR a global/static C variable of the program, e.g. "press_count": its
+                 address (and size) come from the ELF. elf: default the one run_on_arm loaded.
+        write    words written first, e.g. ["0x1", "255"].
+        count    words to read (max 256); default 1, or the whole variable for a symbol.
+        Reading an address with no peripheral can hang the bus.
         """
-        addr = int(str(address), 0)
+        sym_note: dict[str, object] = {}
+        if symbol:
+            elf_p = _elf_for(elf)
+            addr, size = await asyncio.to_thread(
+                arm_flow.symbol_address, elf_p, symbol.strip(), vivado_path()
+            )
+            sym_note = {"symbol": symbol.strip(), "symbol_address": f"0x{addr:08X}",
+                        "symbol_size": size, "elf": str(elf_p)}  # fmt: skip
+            if not count:
+                count = max(1, min((size + 3) // 4, 256))
+        elif address:
+            addr = int(str(address), 0)
+        else:
+            raise ValueError('give address (e.g. "0x41200000") or symbol (e.g. "press_count")')
         if addr % 4 or not 0 <= addr <= 0xFFFFFFFF:
-            raise ValueError("address must be a 32-bit, word-aligned value like 0x40000000")
-        count = max(1, min(int(count), 256))
+            raise ValueError(
+                f"address 0x{addr:X} must be 32-bit and word-aligned (a char/short variable:"
+                " read the word that contains it, address & ~3)"
+            )
+        count = max(1, min(int(count or 1), 256))
         words = [int(str(w), 0) for w in (write or [])]
         await hw_server(hw_server_url)
+        post = (lambda r: {**r, **sym_note}) if sym_note else None
         return await start_xsdb(
-            "mem", arm_flow.build_mem_script(hw_server_url, addr, count, words, int(cpu)), wait, []
+            "mem", arm_flow.build_mem_script(hw_server_url, addr, count, words, int(cpu)), wait,
+            [], post,
         )
 
     @guard
     async def arm_state(
         action: str = "status",
+        elf: str = "",
         cpu: int = 0,
         hw_server_url: str = hardware.DEFAULT_HW_SERVER,
         wait: float = 60.0,
     ) -> dict[str, object]:
         """Inspect or control the ARM core: action status | stop | continue.
 
-        Returns state (Running / Stopped + reason), pc and a backtrace: use it when the program
-        seems hung (stuck in a loop, a data abort, waiting on a peripheral).
+        Returns state (Running / Stopped + reason), pc and a backtrace, with function names
+        and file:line (pc_symbol, backtrace_symbols) from the ELF (default: the one run_on_arm
+        loaded; or pass elf). Use it when the program seems hung (stuck in a loop, a data
+        abort, waiting on a peripheral). A running core is not stopped by status: pc is then
+        a snapshot; action="stop" gives a stable backtrace (continue resumes).
         """
         action = action.strip().lower()
         if action not in ("status", "stop", "continue"):
             raise ValueError("action must be status, stop or continue")
+        elf_p = _elf_for(elf, required=False)
+        vp = vivado_path()
+        post = (lambda r: arm_flow.annotate_state(r, elf_p, vp)) if elf_p else None
         await hw_server(hw_server_url)
         return await start_xsdb(
-            "state", arm_flow.build_state_script(hw_server_url, int(cpu), action), wait, []
+            "state", arm_flow.build_state_script(hw_server_url, int(cpu), action), wait, [], post
         )
+
+    # ------------------------------------------------------------------ pins
+
+    @guard
+    async def pin_info(
+        pins: list[str], part: str = "", board_part: str = "", wait: float = 120.0
+    ) -> dict[str, object]:
+        """I/O bank and voltage of FPGA pins, for writing .xdc constraints (IOSTANDARD).
+
+        pins        package pins ("F22"), board pin names ("sws_8bits_tri_i_0") or a whole
+                    board interface ("sws_8bits", "leds_8bits").
+        part, board_part  default: those of the open project.
+        Returns per pin: bank, bank_type (HR/HP), function, and from the board files the
+        board's name for it and its IOSTANDARD; per bank: the IOSTANDARDs the board files use
+        and the resulting voltage_v. All pins of a bank must use IOSTANDARDs of that voltage.
+        The first call for a part takes ~15 s (Vivado reads the device once; then cached).
+        Does not touch the open project or design.
+        """
+        if not part or not board_part:
+            r = await vivado(
+                soc._script(
+                    "set p [::vmcp::need_project]\n::vmcp::kv part [get_property PART $p]\n"
+                    "::vmcp::kv board_part [get_property board_part $p]\n"
+                ),
+                min(wait, 60),
+            )
+            if r.get("status") != "ok":
+                return r
+            part = part or str(r.get("part") or "")
+            board_part = board_part or str(r.get("board_part") or "")
+        from vivado_mcp import pins as pins_mod  # noqa: PLC0415
+
+        try:
+            out = await asyncio.to_thread(pins_mod.pin_info, list(pins), part, board_part, vivado_path())
+        except pins_mod.PinError as exc:
+            return {"status": "error", "error": str(exc)}
+        return {"status": "ok", **out}
 
     # ------------------------------------------------------------------ UART
 
@@ -721,6 +901,21 @@ def register(mcp, submit_and_wait, get_session) -> None:  # noqa: C901 - one clo
             del _UARTS[key]
             return {"status": "ok", "port": key, "closed": True}
         raise ValueError("action must be list, open, read, write or close")
+
+
+_LAST_ELF: dict[str, Path] = {}
+
+
+def _elf_for(elf: str, required: bool = True) -> Path | None:
+    """The ELF for symbol names: the given one, else the last one run_on_arm loaded."""
+    if elf:
+        return arm_flow.abs_file(elf, "elf", (".elf",))
+    last = _LAST_ELF.get("path")
+    if last is not None and last.is_file():
+        return last
+    if required:
+        raise ValueError("no ELF known yet: pass elf=<path to the .elf> (or run_on_arm first)")
+    return None
 
 
 def live_info(mon: UartMonitor, viewer: bool = False) -> dict[str, object]:

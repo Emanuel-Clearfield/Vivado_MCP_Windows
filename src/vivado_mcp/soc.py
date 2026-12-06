@@ -267,11 +267,13 @@ proc ::vmcp::top_ports {} {
     }
     return $out
 }
-proc ::vmcp::pin_check {} {
-    # kv top_port per wrapper port; returns the ports that lack PACKAGE_PIN / IOSTANDARD.
+proc ::vmcp::pin_check {{hdl 0}} {
+    # kv top_port per top-level port; returns the ports that lack PACKAGE_PIN / IOSTANDARD.
+    # hdl 1: the ports of the HDL top (elaborated) instead of the block-design wrapper.
+    set recs [expr {$hdl ? [::vmcp::hdl_ports] : [::vmcp::top_ports]}]
     set toks [dict create PACKAGE_PIN [::vmcp::xdc_tokens PACKAGE_PIN] IOSTANDARD [::vmcp::xdc_tokens IOSTANDARD]]
     set missing {}
-    foreach rec [::vmcp::top_ports] {
+    foreach rec $recs {
         lassign $rec name idxs board
         set label [expr {$idxs eq {} ? $name : "$name\[[lindex $idxs end]:[lindex $idxs 0]\]"}]
         if {$board} {
@@ -300,6 +302,129 @@ proc ::vmcp::pin_check {} {
     }
     return $missing
 }
+proc ::vmcp::same_val {a b} {
+    if {[string equal -nocase $a $b]} { return 1 }
+    if {[string is double -strict $a] && [string is double -strict $b]} { return [expr {$a == $b}] }
+    set m {true 1 false 0}
+    return [string equal [string map -nocase $m $a] [string map -nocase $m $b]]
+}
+proc ::vmcp::set_config {c pairs} {
+    # Check every name, set all, read back. Vivado only WARNS when it ignores a value (disabled
+    # parameter, e.g. fixed by a board interface): then restore the old values and fail.
+    set cell [get_property NAME $c]
+    set props [list_property $c]
+    set old {}
+    foreach {k v} $pairs {
+        if {[lsearch -exact $props $k] < 0} {
+            error "VMCP: '$cell' has no parameter [string range $k 7 end]. See get_design_info(cell=\"$cell\")."
+        }
+        lappend old $k [get_property $k $c]
+    }
+    set_property -dict $pairs $c
+    set bad {}
+    foreach {k v} $pairs {
+        set now [get_property $k $c]
+        if {![::vmcp::same_val $now $v]} { lappend bad "[string range $k 7 end]=$v (stays $now)" }
+    }
+    if {$bad eq {}} { return }
+    catch {set_property -dict $old $c}
+    set msg "VMCP: Vivado did not apply [join $bad {, }] on '$cell' (the parameter is disabled or\
+ Vivado chose another value; see the WARNING lines). Nothing was changed."
+    foreach p $props {
+        if {![string match CONFIG.*_BOARD_INTERFACE $p]} { continue }
+        set bv [get_property $p $c]
+        if {$bv ne {} && $bv ne "Custom"} {
+            append msg " '$cell' is bound to a board interface ([string range $p 7 end]=$bv), which\
+ fixes its parameters: put [string range $p 7 end]: \"Custom\" into the same config to set them by hand\
+ (then constrain its pins in an .xdc)."
+            break
+        }
+    }
+    error $msg
+}
+proc ::vmcp::txn_begin {} {
+    # Save point for a block-design edit: a tool that fails half-way reverts to it.
+    set d [current_bd_design]
+    save_bd_design $d
+    return [list $d [get_files -quiet [get_property NAME $d].bd]]
+}
+proc ::vmcp::txn_revert {txn} {
+    lassign $txn d f
+    if {$f eq {}} { return }
+    catch {close_bd_design $d}
+    catch {open_bd_design $f}
+    ::vmcp::kv reverted "block design restored to its state before this call"
+}
+proc ::vmcp::prune_nets {nets what} {
+    # Nets that lost an endpoint: no pin left -> delete it and its ports; one pin and no port
+    # left -> delete the dangling net (so the pin can be connected or made external again).
+    foreach n $nets {
+        if {[catch {set intf [expr {[get_property CLASS $n] eq "bd_intf_net"}]}]} { continue }
+        if {$intf} {
+            set pins [get_bd_intf_pins -quiet -of $n]
+            set ports [get_bd_intf_ports -quiet -of $n]
+        } else {
+            set pins [get_bd_pins -quiet -of $n]
+            set ports [get_bd_ports -quiet -of $n]
+        }
+        if {$pins eq {}} {
+            delete_bd_objs $n
+            foreach x $ports {
+                delete_bd_objs $x
+                ::vmcp::kv removed "port [file tail $x] (was only connected to $what)"
+            }
+        } elseif {[llength $pins] == 1 && $ports eq {}} {
+            delete_bd_objs $n
+            ::vmcp::kv removed "net [file tail $n] (dangling at [string trimleft $pins /])"
+        }
+    }
+}
+proc ::vmcp::shrink_interconnects {} {
+    # An AXI interconnect keeps its master ports after the slave is deleted; unused ports at the
+    # END are dropped (NUM_MI), one in the middle stays (validation warns about it).
+    foreach ic [get_bd_cells -quiet -filter {VLNV =~ "*:axi_interconnect:*" || VLNV =~ "*:smartconnect:*"}] {
+        set n [get_property CONFIG.NUM_MI $ic]
+        set n0 $n
+        while {$n > 1} {
+            set pin [get_bd_intf_pins -quiet $ic/M[format %02d [expr {$n-1}]]_AXI]
+            if {$pin ne {} && [get_bd_intf_nets -quiet -of $pin] ne {}} { break }
+            incr n -1
+        }
+        if {$n != $n0} {
+            set_property CONFIG.NUM_MI $n $ic
+            ::vmcp::kv removed "interconnect [file tail $ic]: unused master ports (NUM_MI $n0 -> $n)"
+        }
+        for {set i 0} {$i < $n} {incr i} {
+            set pin [get_bd_intf_pins -quiet $ic/M[format %02d $i]_AXI]
+            if {$pin ne {} && [get_bd_intf_nets -quiet -of $pin] eq {}} {
+                ::vmcp::kv note "[file tail $ic]/M[format %02d $i]_AXI is unused (harmless; validation warns)"
+            }
+        }
+    }
+}
+proc ::vmcp::hdl_ports {} {
+    # Ports of the HDL top (no block design): elaborate the RTL (about 10-30 s), read the ports,
+    # close that design again.
+    set before [get_designs -quiet]
+    if {[catch {synth_design -rtl -rtl_skip_mlo -name vmcp_rtl} err]} {
+        error "VMCP: The HDL does not elaborate (syntax error or missing module?); see the ERROR\
+ lines. Fix the source and try again."
+    }
+    set ports [dict create]
+    foreach p [get_ports -quiet] {
+        set n [get_property NAME $p]
+        if {[regexp {^(.*)\[(\d+)\]$} $n -> base i]} {
+            dict lappend ports $base $i
+        } elseif {![dict exists $ports $n]} {
+            dict set ports $n {}
+        }
+    }
+    catch {close_design}
+    if {$before ne {}} { catch {current_design [lindex $before 0]} }
+    set out {}
+    foreach n [lsort [dict keys $ports]] { lappend out [list $n [lsort -integer [dict get $ports $n]] 0] }
+    return $out
+}
 proc ::vmcp::addr_lines {} {
     foreach sp [get_bd_addr_spaces -quiet -of [::vmcp::ps]] {
         foreach s [get_bd_addr_segs -quiet -of $sp] {
@@ -312,6 +437,17 @@ proc ::vmcp::addr_lines {} {
 
 
 PRELUDE_MARK = "# vmcp-soc-tool"  # first line of every design-tool script (job_status uses it)
+
+
+def _bd_txn(head: str, body: str) -> str:
+    """`head` opens the block design; `body` edits it. On any error the block design is
+    reverted to its saved state (no half-done edits) and the error is passed on."""
+    return (
+        head
+        + "set ::vmcp::txn [::vmcp::txn_begin]\n"
+        + "if {[catch {\n" + body + "\n} err opts]} { ::vmcp::txn_revert $::vmcp::txn;"
+        + ' return -options $opts "$err (Block design unchanged: this call was undone.)" }\n'
+    )
 
 
 def _script(body: str) -> str:
@@ -422,19 +558,7 @@ def build_create_zynq_system(
     ps_config: dict[str, object] | None = None,
 ) -> str:
     design = check(design, _INST, "design name")
-    if not (10 <= float(fclk0_mhz) <= 250):
-        raise SocError("fclk0_mhz must be between 10 and 250")
-    enable: list[str] | None = None
-    if ps_peripherals is not None:
-        enable = [p.strip().upper() for p in ps_peripherals if p.strip()]
-        bad = [p for p in enable if p not in PS_PERIPHERALS]
-        if bad:
-            raise SocError(f"unknown PS peripherals {bad}. Known: {PS_PERIPHERALS}")
-    cfg = {}
-    for k, v in (ps_config or {}).items():
-        key = k.strip()
-        key = key if key.upper().startswith("CONFIG.") else "CONFIG." + key
-        cfg[check(key, _SIMPLE, "ps_config key")] = v
+    ps_body = _ps_body(ps_peripherals, fclk0_mhz, True if fabric_interrupts else None, ps_config)
     body = (
         f"set design {tcl_word(design)}\n"
         + r"""
@@ -449,9 +573,32 @@ set preset [expr {[get_property board_part [current_project]] ne {} ? 1 : 0}]
 apply_bd_automation -rule xilinx.com:bd_rule:processing_system7 -config [list make_external\
  "FIXED_IO, DDR" apply_board_preset $preset Master Disable Slave Disable] $ps
 if {!$preset} { ::vmcp::kv warning "No board part: PS7 has default (not board) DDR/MIO settings." }
-set props [list_property $ps]
 """
     )
+    return _script(body + ps_body)
+
+
+def _ps_body(
+    ps_peripherals: list[str] | None,
+    fclk0_mhz: float | None,
+    fabric_interrupts: bool | None,
+    ps_config: dict[str, object] | None,
+) -> str:
+    """Tcl that applies PS7 settings to $ps (None = leave unchanged), saves and reports."""
+    enable: list[str] | None = None
+    if ps_peripherals is not None:
+        enable = [p.strip().upper() for p in ps_peripherals if p.strip()]
+        bad = [p for p in enable if p not in PS_PERIPHERALS]
+        if bad:
+            raise SocError(f"unknown PS peripherals {bad}. Known: {PS_PERIPHERALS}")
+    if fclk0_mhz is not None and not (10 <= float(fclk0_mhz) <= 250):
+        raise SocError("fclk0_mhz must be between 10 and 250")
+    cfg = {}
+    for k, v in (ps_config or {}).items():
+        key = k.strip()
+        key = key if key.upper().startswith("CONFIG.") else "CONFIG." + key
+        cfg[check(key, _SIMPLE, "ps_config key")] = v
+    body = "set props [list_property $ps]\n"
     if enable is not None:
         body += f"set enable {tcl_list(enable)}\n"
         body += (
@@ -463,11 +610,21 @@ set props [list_property $ps]
 }
 """
         )
-    body += f"set_property CONFIG.PCW_FPGA0_PERIPHERAL_FREQMHZ {float(fclk0_mhz):g} $ps\n"
-    if fabric_interrupts:
-        body += "set_property -dict [list CONFIG.PCW_USE_FABRIC_INTERRUPT 1 CONFIG.PCW_IRQ_F2P_INTR 1] $ps\n"
-    for k, v in cfg.items():
-        body += f"set_property {tcl_word(k)} {tcl_word(v)} $ps\n"
+    if fclk0_mhz is not None:
+        body += f"set_property CONFIG.PCW_FPGA0_PERIPHERAL_FREQMHZ {float(fclk0_mhz):g} $ps\n"
+    if fabric_interrupts is not None:
+        v = 1 if fabric_interrupts else 0
+        body += f"set_property -dict [list CONFIG.PCW_USE_FABRIC_INTERRUPT {v} CONFIG.PCW_IRQ_F2P_INTR {v}] $ps\n"
+    for k in cfg:
+        body += f"set key {tcl_word(k)}\n"
+        body += r"""if {[lsearch -exact $props $key] < 0} {
+    error "VMCP: The PS7 has no parameter $key. Names look like PCW_USE_S_AXI_HP0 (see\
+ get_design_info(cell=\"processing_system7_0\", config_filter=\"*HP0*\"))."
+}
+"""
+    if cfg:
+        pairs = " ".join(f"{tcl_word(k)} {tcl_word(v)}" for k, v in cfg.items())
+        body += f"::vmcp::set_config $ps [list {pairs}]\n"
     body += r"""save_bd_design
 set on {}
 foreach p [list_property $ps CONFIG.PCW_*_PERIPHERAL_ENABLE] {
@@ -480,6 +637,146 @@ foreach p [list_property $ps CONFIG.PCW_*_PERIPHERAL_ENABLE] {
 ::vmcp::kv fabric_interrupts [get_property CONFIG.PCW_USE_FABRIC_INTERRUPT $ps]
 if {[lsearch $on UART1] < 0 && [lsearch $on UART0] < 0} {
     ::vmcp::kv warning "No PS UART enabled: printf/xil_printf output will go nowhere."
+}
+"""
+    return body
+
+
+def build_configure_ps(
+    ps_peripherals: list[str] | None = None,
+    fclk0_mhz: float | None = None,
+    fabric_interrupts: bool | None = None,
+    ps_config: dict[str, object] | None = None,
+    design: str = "",
+) -> str:
+    """Change the PS7 of an existing block design (create_zynq_system only creates)."""
+    if ps_peripherals is None and fclk0_mhz is None and fabric_interrupts is None and not ps_config:
+        raise SocError("nothing to change: give ps_peripherals, fclk0_mhz, fabric_interrupts or ps_config")
+    design = check(design, _INST, "design") if design else ""
+    head = f"::vmcp::bd {tcl_word(design)}\n" if design else "::vmcp::bd\n"
+    body = "set ps [::vmcp::ps]\n"
+    body += _ps_body(ps_peripherals, fclk0_mhz, fabric_interrupts, ps_config)
+    body += (
+        "::vmcp::kv next {Hardware changed: build_hardware, then create_arm_platform(overwrite=true)"
+        " and build_arm_app.}\n"
+    )
+    return _script(_bd_txn(head, body))
+
+
+def build_modify_design(
+    set_config: dict[str, dict[str, object]] | None = None,
+    remove: list[str] | None = None,
+    design: str = "",
+) -> str:
+    """Change parameters of existing cells and/or delete cells and external ports."""
+    if not set_config and not remove:
+        raise SocError("nothing to do: give set_config and/or remove")
+    design = check(design, _INST, "design") if design else ""
+    head = f"::vmcp::bd {tcl_word(design)}\n" if design else "::vmcp::bd\n"
+    body = ""
+    for cell, cfg in (set_config or {}).items():
+        cell = check(cell.strip("/"), _PIN, "cell")
+        if not cfg:
+            continue
+        pairs = []
+        for k, v in cfg.items():
+            key = k.strip()
+            key = key if key.upper().startswith("CONFIG.") else "CONFIG." + key
+            pairs += [tcl_word(check(key, _SIMPLE, "config key")), tcl_word(v)]
+        body += f"set cell {tcl_word(cell)}\nset pairs [list {' '.join(pairs)}]\n"
+        body += r"""set c [get_bd_cells -quiet /$cell]
+if {$c eq {}} { error "VMCP: No cell '$cell' in the block design (see get_design_info)." }
+if {[string match "*:processing_system7:*" [get_property VLNV $c]]} {
+    error "VMCP: Change the Zynq PS with configure_ps, not modify_design."
+}
+::vmcp::set_config $c $pairs
+foreach {k v} $pairs { ::vmcp::kv changed "$cell [string range $k 7 end]=[get_property $k $c]" }
+"""
+    for obj in remove or []:
+        obj = check(obj.strip("/"), _PIN, "object to remove")
+        body += f"set obj {tcl_word(obj)}\n"
+        body += r"""set o [get_bd_cells -quiet /$obj]
+if {$o ne {}} {
+    if {[string match "*:processing_system7:*" [get_property VLNV $o]]} {
+        error "VMCP: Refusing to remove the Zynq PS (everything depends on it)."
+    }
+    # The nets survive the cell: afterwards delete those left without pins (with their
+    # external ports) or with a single dangling pin.
+    set nets {}
+    foreach p [get_bd_pins -quiet -of $o] { foreach n [get_bd_nets -quiet -of $p] { lappend nets $n } }
+    foreach p [get_bd_intf_pins -quiet -of $o] {
+        foreach n [get_bd_intf_nets -quiet -of $p] { lappend nets $n }
+    }
+    delete_bd_objs $o
+    ::vmcp::kv removed "cell $obj"
+    ::vmcp::prune_nets [lsort -unique $nets] $obj
+} else {
+    set o [get_bd_intf_ports -quiet /$obj]
+    set nets [get_bd_intf_nets -quiet -of $o]
+    if {$o eq {}} {
+        set o [get_bd_ports -quiet /$obj]
+        set nets [get_bd_nets -quiet -of $o]
+    }
+    if {$o eq {}} { error "VMCP: No cell or external port '$obj' in the block design (see get_design_info)." }
+    delete_bd_objs $o
+    ::vmcp::kv removed "port $obj"
+    ::vmcp::prune_nets $nets $obj
+}
+"""
+    if remove:
+        body += "::vmcp::shrink_interconnects\n"
+    body += r"""assign_bd_address -quiet
+save_bd_design
+::vmcp::addr_lines
+"""
+    return _script(_bd_txn(head, body))
+
+
+def build_add_sources(files: list[str], kind: str = "design", top: str = "") -> str:
+    """Add HDL design or simulation files (used in place, not copied) and set the top."""
+    kind = (kind or "design").strip().lower()
+    fileset = {"design": "sources_1", "sim": "sim_1", "simulation": "sim_1"}.get(kind)
+    if fileset is None:
+        raise SocError("kind must be design or sim (constraints: add_constraints)")
+    if not files and not top:
+        raise SocError("give files and/or top")
+    paths = [tcl_dir(f, "source file") for f in files or []]
+    top = check(top, _INST, "top module") if top else ""
+    body = "::vmcp::need_project\n"
+    body += f"set fs [get_filesets {fileset}]\nset files {tcl_list(paths)}\nset top {tcl_word(top)}\n"
+    body += r"""set have {}
+foreach f [get_files -quiet -of $fs] { lappend have [file normalize $f] }
+foreach f $files {
+    if {![file isfile $f]} { error "VMCP: Source file not found: $f" }
+    if {[lsearch -exact $have [file normalize $f]] >= 0} { ::vmcp::kv already_added $f; continue }
+    add_files -norecurse -fileset $fs [list $f]  ;# a list: a path with spaces is ONE file
+    ::vmcp::kv added $f
+}
+if {$top ne {}} {
+    set_property top $top $fs
+    if {[get_property NAME $fs] eq "sim_1"} { set_property top_lib xil_defaultlib $fs }
+}
+update_compile_order -fileset $fs
+::vmcp::kv fileset [get_property NAME $fs]
+::vmcp::kv top [get_property top $fs]
+set n 0
+foreach f [get_files -quiet -of $fs -filter {FILE_TYPE != "Block Designs"}] {
+    if {[string match *.bd $f] || [string match */bd/* $f]} { continue }
+    if {[incr n] > 40} { break }
+    ::vmcp::kv source $f
+}
+"""
+    return _script(body)
+
+
+def build_run_dirs() -> str:
+    """Run directories (for the report files) and their state."""
+    body = r"""::vmcp::need_project
+foreach r {impl_1 synth_1} {
+    set ro [get_runs -quiet $r]
+    if {$ro eq {}} { continue }
+    ::vmcp::kv run_dir [get_property DIRECTORY $ro]
+    ::vmcp::kv run "$r|[get_property STATUS $ro]|[get_property PROGRESS $ro]"
 }
 """
     return _script(body)
@@ -506,8 +803,8 @@ def build_add_ip(
     body = ""
     if ip_repo:
         body += _repo_snippet(tcl_dir(ip_repo, "ip_repo"))
-    body += f"::vmcp::bd {tcl_word(design)}\n" if design else "::vmcp::bd\n"
-    body += f"set vlnv [::vmcp::ipdef {tcl_word(ip)}]\n"
+    head = body + (f"::vmcp::bd {tcl_word(design)}\n" if design else "::vmcp::bd\n")
+    body = f"set vlnv [::vmcp::ipdef {tcl_word(ip)}]\n"
     if instance:
         body += f"set inst {tcl_word(instance)}\n"
     else:
@@ -520,10 +817,13 @@ set inst ${base}_$n
 set c [create_bd_cell -type ip -vlnv $vlnv $inst]
 set props [list_property $c]
 """
+    pairs = []
     for k, v in (config or {}).items():
         key = k.strip()
         key = key if key.upper().startswith("CONFIG.") else "CONFIG." + key
-        body += f"set_property {tcl_word(check(key, _SIMPLE, 'config key'))} {tcl_word(v)} $c\n"
+        pairs.append(f"{tcl_word(check(key, _SIMPLE, 'config key'))} {tcl_word(v)}")
+    if pairs:
+        body += f"::vmcp::set_config $c [list {' '.join(pairs)}]\n"
     for pin, bif in (board_interfaces or {}).items():
         pin = check(pin, _INST, "board_interfaces pin")
         bif = check(bif, _SIMPLE, "board interface")
@@ -545,7 +845,13 @@ apply_bd_automation -rule xilinx.com:bd_rule:board -config [list Board_Interface
         )
     if connect_axi:
         body += r"""set ps [::vmcp::ps]
-foreach p [get_bd_intf_pins -quiet -of $c -filter {MODE == Slave && VLNV =~ "*:aximm_rtl:*"}] {
+set slaves [get_bd_intf_pins -quiet -of $c -filter {MODE == Slave && VLNV =~ "*:aximm_rtl:*"}]
+if {$slaves ne {} && [get_property CONFIG.PCW_USE_M_AXI_GP0 $ps] ne 1} {
+    # build_hardware turns an unused GP0 off; an AXI peripheral needs it again.
+    set_property CONFIG.PCW_USE_M_AXI_GP0 1 $ps
+    ::vmcp::kv note "Enabled the PS port M_AXI_GP0 for the AXI connection."
+}
+foreach p $slaves {
     if {[get_bd_intf_nets -quiet -of $p] ne {}} { continue }
     apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list Clk_master Auto Clk_slave Auto\
  Clk_xbar Auto Master $ps/M_AXI_GP0 Slave $p ddr_seg Auto intc_ip Auto master_apm 0] $p
@@ -559,7 +865,7 @@ save_bd_design
 ::vmcp::kv pins [::vmcp::cell_summary $c]
 ::vmcp::addr_lines
 """
-    return _script(body)
+    return _script(_bd_txn(head, body))
 
 
 def _repo_snippet(repo: str) -> str:
@@ -617,7 +923,8 @@ def build_connect(
     design: str = "",
 ) -> str:
     design = check(design, _INST, "design") if design else ""
-    body = f"::vmcp::bd {tcl_word(design)}\n" if design else "::vmcp::bd\n"
+    head = f"::vmcp::bd {tcl_word(design)}\n" if design else "::vmcp::bd\n"
+    body = ""
     for pair in connections or []:
         if len(pair) != 2:
             raise SocError(f"each connection is [from, to]; got {pair}")
@@ -642,7 +949,7 @@ if {$ia ne {} && $ib ne {}} {
         )
     body += _external_snippet("", external, external_names)
     body += "assign_bd_address -quiet\nsave_bd_design\n"
-    return _script(body)
+    return _script(_bd_txn(head, body))
 
 
 def build_package_ip(
@@ -752,7 +1059,20 @@ if {$old ne {}} {
 set d {}
 if {[get_files -quiet *.bd] ne {}} { catch {set d [::vmcp::bd]} }
 if {$d ne {}} {
+    # Port widths (GPIO width ...) are only propagated by validation: without it a 4-bit
+    # port looks 1 bit wide and correct constraints are reported as missing.
+    if {[catch {validate_bd_design -quiet}]} {
+        ::vmcp::kv note "The block design does not validate yet, so port widths may be wrong;\
+ build_hardware validates and checks the pins again."
+    }
     foreach m [::vmcp::pin_check] { ::vmcp::kv unconstrained $m }
+} elseif {[get_property top [current_fileset]] ne {}} {
+    # HDL-only project: the ports of the top module (elaborated).
+    if {[catch {set m [::vmcp::pin_check 1]} err]} {
+        ::vmcp::kv note "Pins not checked: [string map {VMCP: {}} $err]"
+    } else {
+        foreach x $m { ::vmcp::kv unconstrained $x }
+    }
 }
 """
     return _script(body)
@@ -832,11 +1152,60 @@ foreach k [lsort [list_property $c CONFIG.*]] {
     return body
 
 
-def build_launch_build(design: str = "", jobs: int = 4, check_pins: bool = True) -> str:
+_HDL_PIN_CHECK = r"""set missing [::vmcp::pin_check 1]
+    if {$missing ne {}} {
+        error "VMCP: Not started: top-level ports without PACKAGE_PIN/IOSTANDARD in the .xdc\
+ files: [join $missing {, }] (add_constraints shows every port's status). If the constraints\
+ are there in a form this check\
+ cannot read, call build_hardware(check_pins=false)."
+    }"""
+
+
+def build_launch_build(
+    design: str = "", jobs: int = 4, check_pins: bool = True, top: str = ""
+) -> str:
     design = check(design, _INST, "design") if design else ""
+    top = check(top, _INST, "top module") if top else ""
     jobs = max(1, min(int(jobs), 32))
-    body = f"set d [::vmcp::bd {tcl_word(design)}]\n" if design else "set d [::vmcp::bd]\n"
+    body = ""
+    if not design:
+        # HDL flow: an HDL top of your own (no block design, or top= given explicitly).
+        body += f"::vmcp::need_project\nset top {tcl_word(top)}\n"
+        body += r"""if {$top ne {} || [get_files -quiet *.bd] eq {}} {
+    if {$top ne {}} { set_property top $top [current_fileset] }
+    update_compile_order -fileset sources_1
+    set t [get_property top [current_fileset]]
+    if {$t eq {}} {
+        error "VMCP: No top module. Add your HDL with add_sources(files=\[...\], top=<module>)."
+    }
+    if {[get_files -quiet -of [get_filesets constrs_1] -filter {FILE_TYPE == XDC}] eq {}} {
+        error "VMCP: No constraint (.xdc) files: every top-level port needs PACKAGE_PIN and\
+ IOSTANDARD, and a clock input needs create_clock (add_constraints)."
+    }
+    ::vmcp::kv flow hdl
+    HDL_PIN_CHECK
+    reset_run synth_1
+    launch_runs impl_1 -to_step write_bitstream -jobs JOBS
+    ::vmcp::kv launched impl_1
+    ::vmcp::kv top $t
+    return [join $::vmcp::r \n]
+}
+""".replace("JOBS", str(jobs)).replace("HDL_PIN_CHECK", _HDL_PIN_CHECK if check_pins else "")
+    body += f"set d [::vmcp::bd {tcl_word(design)}]\n" if design else "set d [::vmcp::bd]\n"
     body += r"""assign_bd_address -quiet
+if {![catch {::vmcp::ps} ps]} {
+    # An enabled PS master port with nothing on it fails validation (its ACLK has no clock).
+    foreach gp {M_AXI_GP0 M_AXI_GP1} {
+        set key CONFIG.PCW_USE_$gp
+        if {[lsearch -exact [list_property $ps] $key] < 0 || [get_property $key $ps] ne 1} { continue }
+        set pin [get_bd_intf_pins -quiet $ps/$gp]
+        if {$pin ne {} && [get_bd_intf_nets -quiet -of $pin] eq {}} {
+            set_property $key 0 $ps
+            ::vmcp::kv note "Disabled the unused PS port $gp (nothing connected to it; its clock\
+ input would fail validation). add_ip_to_design enables it again when needed."
+        }
+    }
+}
 validate_bd_design
 save_bd_design
 set name [get_property NAME $d]
@@ -933,8 +1302,13 @@ if {$state eq "done"} {
     }
     ::vmcp::kv run_warning_count $nw
     ::vmcp::kv run_critical_count $nc
+    if {[get_files -quiet *.bd] eq {}} {
+        ::vmcp::kv note "No block design, so no .xsa (that is for ARM software). Load the\
+ bitstream with program_device(bitstream=...)."
+    }
 """
     if export_xsa:
+        body += "    if {[get_files -quiet *.bd] ne {}} {\n"
         body += (
             f"    set xsa {tcl_word(xsa)}\n"
             if xsa
@@ -942,6 +1316,7 @@ if {$state eq "done"} {
         )
         body += r"""    write_hw_platform -fixed -include_bit -force -file $xsa
     ::vmcp::kv exported_xsa $xsa
+    }
 """
     body += "}\n"
     return _script(body)
@@ -955,7 +1330,9 @@ _LISTS = {
     "connected": "connections", "warning": "warnings", "run": "runs", "log_error": "log_errors",
     "xsa": "xsa_files", "upgraded_cells": "upgraded_cells", "top_port": "top_level_ports",
     "unconstrained": "unconstrained_ports", "ip_config": "ip_config",
-    "run_critical": "run_critical_warnings",
+    "run_critical": "run_critical_warnings", "changed": "changed", "removed": "removed",
+    "added": "added", "already_added": "already_added", "source": "sources",
+    "run_dir": "run_dirs",
 }  # fmt: skip
 
 
@@ -987,17 +1364,28 @@ _NOISE = ("[Board 49-26]", "[IP_Flow 19-11888]", "[IP_Flow 19-11770]", "[IP_Flow
           "[IP_Flow 19-4994]")  # fmt: skip
 
 
+_NOT_CONTINUATION = ("INFO:", "Vivado%", "@@VSS", "#", "Resolution:")
+
+
 def summarize_console(console: str, keep_warnings: int = 10) -> dict[str, object]:
     """Errors and critical warnings in full, plain warnings capped; INFO dropped."""
     errors, critical, warnings = [], [], []
+    target: list[str] | None = None  # message whose text continues on the next lines
     for line in (console or "").splitlines():
-        m = _MSG.match(line.strip())
+        text = line.strip()
+        m = _MSG.match(text)
         if not m:
+            # e.g. [BD 41-758] "...not connected to a valid clock source:" lists the pins below.
+            if target is not None and text and not text.startswith(_NOT_CONTINUATION):
+                if len(target[-1]) < 1200:
+                    target[-1] += " " + text[:300]
+                continue
+            target = None
             continue
         kind = m.group(1)
-        (
-            errors if kind == "ERROR" else critical if kind.startswith("CRITICAL") else warnings
-        ).append(line.strip()[:400])
+        dest = errors if kind == "ERROR" else critical if kind.startswith("CRITICAL") else warnings
+        dest.append(text[:400])
+        target = dest if text.endswith(":") and dest is not warnings else None
     out: dict[str, object] = {}
     if errors:
         out["errors"] = errors[:30]

@@ -23,10 +23,28 @@ you never have to write Vivado Tcl. Tested with Vivado/Vitis 2025.2 and an Avnet
 | 12 | Run on the board | `run_on_arm(elf, xsa, uart_port="COM5")` | 10-20 s |
 | 13 | Watch output | `uart_monitor(action="read")` | - |
 
+Changing your mind later: `configure_ps(...)` changes the PS (e.g. add TTC0),
+`modify_design(set_config={cell: {...}}, remove=[...])` changes IP parameters or deletes
+cells/ports. After `hardware_build_status` says done, `get_build_report()` gives utilization,
+timing and power.
+
 `get_design_info()` shows the current state at any time (cells, ports, address map, runs, XSAs,
 `top_level_ports` with their pin status). `get_design_info(cell="oled_ctrl")` adds that IP's
 parameters (`ip_config`), e.g. to check a `config` you passed. Never use raw `open_project`:
 `open_soc_project` also sets up the board files, which a new session needs.
+
+## Without the ARM: plain HDL
+
+```
+create_soc_project(project_dir="C:/work", name="blink")      # board files, or board="", part=...
+add_sources(files=["C:/work/src/blink.v"], top="blink")
+add_sources(files=["C:/work/src/tb_blink.v"], kind="sim", top="tb_blink")   # optional
+add_constraints(files=["C:/work/src/blink.xdc"])               # pins + create_clock
+build_hardware()  ->  hardware_build_status(wait=240)  ->  get_build_report()
+program_device(bitstream=<bitstream>)
+```
+No block design means no `.xsa`; `run_simulation()` runs the testbench (1 ms by default, or
+`run_time="5 ms"`; end it with `$finish` and print `TEST PASS` / `TEST FAIL`).
 
 ## Long operations: status "running"
 
@@ -45,6 +63,8 @@ with `hardware_build_status(wait=240)`.
 - **Keep TTC0 enabled if you will use lwIP** (Ethernet/TCP). Older (SDK) labs say "turn Timer0
   off" because the old echo server used the SCU timer; the Vitis 2025.2 lwIP templates refuse a
   design without a TTC.
+- A PS-only design (e.g. just Ethernet, no IP in the PL) is fine: `build_hardware` turns off
+  the PS's unused AXI master port (`M_AXI_GP0`), which would otherwise fail validation.
 
 ### 3. Adding IP (example: LEDs and switches on one AXI GPIO)
 ```
@@ -81,6 +101,9 @@ Every external port that is not a board interface needs, in an `.xdc`:
 set_property PACKAGE_PIN Y11 [get_ports {Col[0]}]
 set_property IOSTANDARD LVCMOS33 [get_ports {Col[*]}]
 ```
+Which IOSTANDARD? `pin_info(pins=["F22", "T22"])` (or a board interface: `pins=["sws_8bits"]`)
+gives each pin's bank and the I/O standard / bank voltage the board files use; all pins of one
+bank need IOSTANDARDs of that bank's voltage.
 `add_constraints` returns `top_level_ports`: the names the `.xdc` must use (exactly, they are
 the HDL wrapper's ports, not the block design's) and their state (`ok`, `no PACKAGE_PIN`,
 `board interface`). `unconstrained_ports` lists what is still missing.
@@ -106,7 +129,9 @@ names the problem; most common: a port without PACKAGE_PIN). `wns < 0` = timing 
 ### 8-10. ARM software
 - `create_arm_platform(workspace, xsa, libs=["lwip220"])` for TCP/IP (lab Part B); no libs for
   plain programs. The result lists `xparameters.pl_peripherals`: the base-address macros, e.g.
-  `XPAR_LED_SWS_BASEADDR`, `XPAR_KEYPAD_0_BASEADDR`.
+  `XPAR_LED_SWS_BASEADDR`, `XPAR_KEYPAD_0_BASEADDR`, and with fabric interrupts
+  (`create_zynq_system(fabric_interrupts=true)`) `xparameters.pl_interrupts`: the interrupt IDs
+  for `XScuGic_Connect`, e.g. `XPAR_FABRIC_BTNS_INTR 29`.
 - After a hardware change: `create_arm_platform(..., overwrite=true)`, then `build_arm_app`.
 - Templates: `hello_world`, `empty_application`, `lwip_echo_server`, `peripheral_tests`,
   `freertos_hello_world`, ... A source file with `main()` replaces the template's main file.
@@ -116,7 +141,7 @@ names the problem; most common: a port without PACKAGE_PIN). `wns < 0` = timing 
 - Compile errors come back as `compile_errors` ("file:line: error: ..."). Fix the file and call
   `build_arm_app(workspace, name, sources=[that file])`.
 
-### Old lab code (SDK era) compiles unchanged
+### Old lab code (SDK era)
 Vitis 2025.2 BSPs only define `XPAR_<INSTANCE>_BASEADDR`; drivers take base addresses
 (`XGpio_Initialize(&g, XPAR_LED_SWS_BASEADDR)`). The tools generate `vmcp_compat.h` (included
 before every file) so these old names still work:
@@ -124,6 +149,9 @@ before every file) so these old names still work:
 `vmcp_compat.c` supplies `platform_enable_interrupts()`, which the old lwIP main.c calls (the
 2025.2 `init_platform()` already starts the timer interrupt). Old lwIP code must still define
 `struct netif *echo_netif;` and set it, as the old template did.
+Not covered: `xtime_l.h` no longer exists (2025.2 uses `xiltimer.h`; `XTime_GetTime` and
+`usleep` are there). A stress test saw `XTime_GetTime()` return 0 until the timer was set up
+by a first `usleep`: call `usleep(1)` once before measuring time.
 
 ### 11-13. Running and the UART
 1. Board: PROG USB (JTAG) and UART USB connected, power on, boot-mode jumpers on **JTAG**
@@ -145,7 +173,11 @@ before every file) so these old names still work:
    pauses (re-open the port to resume).
 5. Without writing C: `arm_memory(address=<base>, count=4)` reads your IP's registers (base =
    the IP's `offset` in `get_design_info()`'s `address_map`, e.g. "0x40000000"),
-   `write=["0x1"]` writes them. `arm_state()` shows whether the program runs or where it is stuck.
+   `write=["0x1"]` writes them. `arm_memory(symbol="press_count")` reads a global/static C
+   variable of the running program by name (address and size from the ELF run_on_arm loaded).
+   `arm_state()` shows whether the program runs or where it is stuck, with function names and
+   file:line (`pc_symbol`, `backtrace_symbols`); `arm_state(action="stop")` for a stable
+   backtrace, then `action="continue"`.
 
 **Do not print on every loop iteration.** A `while(1)` that prints each pass floods the UART
 (115200 baud is ~11 KB/s). The monitor survives it (bounded buffer, repeated lines collapsed,
